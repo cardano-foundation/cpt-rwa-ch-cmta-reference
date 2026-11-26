@@ -505,13 +505,45 @@ pub fn resolve_global_state(
   location: GlobalStateLocation,
   global_state_policy_id: ByteArray,
 ) -> GlobalStateDatum {
-  let gs_output = when location is {
+  gs_datum_from_output(
+    gs_output_at(inputs, reference_inputs, location),
+    global_state_policy_id,
+  )
+}
+
+/// The output `location` names: the one place either resolver finds the
+/// GlobalState UTxO. Fails (UPLC error) if the index is out of range.
+fn gs_output_at(
+  inputs: List<Input>,
+  reference_inputs: List<Input>,
+  location: GlobalStateLocation,
+) -> Output {
+  when location is {
     GlobalStateSpent { global_state_input_index } ->
       utils.safe_list_at(inputs, global_state_input_index).output
     GlobalStateReferenced { global_state_ref_input_index } ->
       utils.safe_list_at(reference_inputs, global_state_ref_input_index).output
   }
-  gs_datum_from_output(gs_output, global_state_policy_id)
+}
+
+/// The raw inline datum of `gs_output`, once the single GlobalState NFT has
+/// authenticated it (see `gs_datum_from_output`): the one place the
+/// replaceable readers check the NFT. `gs_core_from_output` keeps its own copy
+/// of the check, because calling this helper changes the compiled bytes, and
+/// so the hashes, of the permanent scripts. Fails (UPLC error) if the NFT is
+/// missing or the datum is not inline.
+fn authenticated_gs_datum(
+  gs_output: Output,
+  global_state_policy_id: ByteArray,
+) -> Data {
+  expect
+    value.quantity_of(
+      assets.to_value(gs_output.value),
+      global_state_policy_id,
+      constants.global_state_asset_name,
+    ) == 1
+  expect InlineDatum(gs_raw) = gs_output.datum
+  gs_raw
 }
 
 /// Authenticates a UTxO as the real GlobalState and returns its datum.
@@ -528,14 +560,7 @@ pub fn gs_datum_from_output(
   gs_output: Output,
   global_state_policy_id: ByteArray,
 ) -> GlobalStateDatum {
-  expect
-    value.quantity_of(
-      assets.to_value(gs_output.value),
-      global_state_policy_id,
-      constants.global_state_asset_name,
-    ) == 1
-  expect InlineDatum(gs_raw) = gs_output.datum
-  decode_global_state(gs_raw)
+  decode_global_state(authenticated_gs_datum(gs_output, global_state_policy_id))
 }
 
 /// Number of `GlobalStateDatum` fields this version defines and reads.
@@ -662,14 +687,9 @@ fn gs_pinned_from_output(
   gs_output: Output,
   global_state_policy_id: ByteArray,
 ) -> GlobalStatePinned {
-  expect
-    value.quantity_of(
-      assets.to_value(gs_output.value),
-      global_state_policy_id,
-      constants.global_state_asset_name,
-    ) == 1
-  expect InlineDatum(gs_raw) = gs_output.datum
-  decode_global_state_pinned(gs_raw)
+  decode_global_state_pinned(
+    authenticated_gs_datum(gs_output, global_state_policy_id),
+  )
 }
 
 /// `resolve_global_state` for the pinned zone: resolves GlobalState from
@@ -685,13 +705,10 @@ pub fn resolve_global_state_pinned(
   location: GlobalStateLocation,
   global_state_policy_id: ByteArray,
 ) -> GlobalStatePinned {
-  let gs_output = when location is {
-    GlobalStateSpent { global_state_input_index } ->
-      utils.safe_list_at(inputs, global_state_input_index).output
-    GlobalStateReferenced { global_state_ref_input_index } ->
-      utils.safe_list_at(reference_inputs, global_state_ref_input_index).output
-  }
-  gs_pinned_from_output(gs_output, global_state_policy_id)
+  gs_pinned_from_output(
+    gs_output_at(inputs, reference_inputs, location),
+    global_state_policy_id,
+  )
 }
 
 /// Read the admin credential from an authenticated GlobalState reference
@@ -1257,6 +1274,12 @@ test decode_global_state_pinned_rejects_a_six_field_datum() fail {
     0,
     list.take(builtin.unconstr_fields(raw), gs_pinned_field_count - 1),
   )
+  decode_global_state_pinned(x) == decode_global_state_pinned(x)
+}
+
+test decode_global_state_pinned_rejects_another_constructor() fail {
+  let raw: Data = test_layout_datum()
+  let x = builtin.constr_data(1, builtin.unconstr_fields(raw))
   decode_global_state_pinned(x) == decode_global_state_pinned(x)
 }
 

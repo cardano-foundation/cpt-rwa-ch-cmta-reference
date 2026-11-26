@@ -801,6 +801,30 @@ test transfer_succeeds_when_clean() {
   run_transfer(t_redeemer(), t_transfer_tx(False, False, False, False))
 }
 
+fn without_gs_nft(input: Input) -> Input {
+  Input {
+    ..input,
+    output: Output { ..input.output, value: from_lovelace(2_000_000) },
+  }
+}
+
+/// A UTxO carrying a GlobalState-shaped datum but NOT the NFT must not stand in
+/// for GlobalState: its datum would decide the pause, the KYC requirements and
+/// the denylist. `transfer_succeeds_when_clean` with only the NFT removed.
+test transfer_rejects_a_global_state_without_its_nft() fail {
+  run_transfer(
+    t_redeemer(),
+    Transaction {
+      ..t_transfer_tx(False, False, False, False),
+      reference_inputs: [
+        t_registry_ref_input(),
+        without_gs_nft(t_gs_ref_input(False, False, False, False)),
+        t_denylist_root_ref_input(),
+      ],
+    },
+  )
+}
+
 // This validator no longer reads a CIP-113 registry node at all — the policy
 // it polices is pinned at compile time. Every fixture above still carries
 // `t_registry_ref_input()` at reference index 0 (unused, kept to minimise

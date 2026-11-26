@@ -3129,22 +3129,6 @@ test rotate_gs_logic_outgoing_refuses_another_constructor() {
   )
 }
 
-// A retyped known field would make the frozen readers trap for good.
-test rotate_gs_logic_fails_when_the_output_is_not_readable() fail {
-  // Constructor 1, which no reader decodes. The outgoing constructor check
-  // refuses it with a False return, which a `fail` test also accepts; the
-  // same shape as `rotate_gs_logic_outgoing_refuses_another_constructor`.
-  let raw: Data = t_rotated_datum()
-  let fields = builtin.unconstr_fields(raw)
-  outgoing(
-    t_new_gs_logic,
-    with_raw_output(
-      t_rotate_tx(t_rotated_datum()),
-      builtin.constr_data(1, fields),
-    ),
-  )
-}
-
 test rotate_gs_logic_fails_with_a_concurrent_security_mint() {
   !outgoing(
     t_new_gs_logic,
