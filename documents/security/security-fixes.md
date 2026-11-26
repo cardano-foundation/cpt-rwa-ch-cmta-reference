@@ -1151,8 +1151,10 @@ address has that many tokens frozen; which ones does not matter".
    covered the rule with a dedicated walk; the shipped fold computes the same `spent` (bare hash,
    security token only), and its `expect` cannot trap where the sender fold has not already.
 2. *Full freeze unchanged.* `None` rejects `h` as a sender and as every kind of destination.
-3. *Exact membership.* A party's element is authenticated (list policy from GlobalState field 9,
-   list spend address pinned) and is either the party's own node or covers it — never both, since
+3. *Exact membership.* A party's element is authenticated by its list policy alone (GlobalState
+   field 9; the list spend address pin this invariant first named was removed in 2026-11,
+   [§22](#22-a-rotation-could-rewrite-the-datum-and-a-list-could-never-be-replaced) (c)) and is
+   either the party's own node or covers it — never both, since
    keys are unique and strictly ascending and `covers_key` is strict.
 4. *Writes are strict, reads fail closed.* Writers `expect` a well-formed `Denylist`; a reader that
    meets an own node it cannot decode rejects that party (a strict soft cast returning False)
@@ -1734,11 +1736,13 @@ non-Int there, although it never uses it.
 
 **The fix.** The core is chosen by one criterion: it is exactly what the scripts that can never be
 redeployed read after genesis — the GlobalState proxy (field 0), the minting proxy (`deactivated`
-and field 4) and the two lists (fields 0–3). That is fields 0–4 (`GlobalStateCore`).
+and field 4) and the two lists (fields 0–3: the power-users list reads 1 and 2, the denylist 0–3).
+That is fields 0–4 (`GlobalStateCore`).
 `mintable_amount` is field 8, outside the pinned zone, in the free zone (a): no permanent script
 reads it. A rotation no longer pins it; this version's incoming side refuses a changed value, and
-`MintSecurity` keeps it an Int. The replaceable readers decode it as before. Moving it 2 list steps
-later, from field 6 to field 8, costs about 28 lovelace per by-index read, which is negligible. The
+`MintSecurity` keeps it an Int. The replaceable readers decode it as before. Moving it from field 5
+to field 8 costs about 5.9 K CPU and no memory per by-index read (`utils.safe_list_at`), well under
+1 lovelace, which is negligible. The
 minting proxy no longer decodes it, which makes the proxy cheaper on every mint and burn (Cost,
 below).
 
@@ -1988,7 +1992,8 @@ change. Memory / CPU units:
 | whole burn | 609,885 / 236,906,020 | 622,324 / 240,735,638 | +12,439 / +3,829,618 |
 
 The transfer and seizure savings are the same at every `n` on those benches, which authenticate one
-denylist element; each further element authenticated saves about 4.6 K mem more.
+denylist element; each further element authenticated saves about 4.1 K mem more
+(`transfer_cost_by_party_count_alternating_nodes`).
 
 Compiled sizes of the unapplied scripts (`compiledCode` in `plutus.json`), in bytes, before → after:
 

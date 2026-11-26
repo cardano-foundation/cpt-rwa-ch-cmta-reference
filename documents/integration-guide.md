@@ -502,9 +502,10 @@ new logic, accepts exactly the input datum with field 0 rewritten. The new hash 
 admin and the minting authority. No security token may be minted, burned or spent in the same
 transaction.
 
-The minting authority's `MintBurn` and the transfer and seizure logic decode all 15 fields strictly
-and ignore anything after field 14, so a successor that retypes, reorders or shortens any of fields
-7–14 needs those readers replaced first, before `LockUpgrades`. `Register` and
+The minting authority's `MintBurn` mint path and the transfer and seizure logic decode all 15
+fields strictly and ignore anything after field 14; a `MintBurn` burn reads fields 0, 1, 3 and 8 by
+position. So a successor that retypes, reorders or shortens any of fields 7–14 needs those readers
+replaced first, before `LockUpgrades`. `Register` and
 `UpgradeRegistryNode` decode only fields 0–6. The upgrade takes two transactions:
 
 1. `RotateMintingScript` to an authority built with the new transfer and seizure hashes. Until step

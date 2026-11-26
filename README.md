@@ -377,7 +377,7 @@ The GlobalState admin has four distinct upgrade paths, plus control over the sup
 
   | Zone | Fields | Who reads them | Rule |
   |---|---|---|---|
-  | Core | 0 logic hash, 1 `deactivated`, 2 admin, 3 power-users list id, 4 minting authority | The scripts that can never be redeployed: the GlobalState proxy (0), the minting proxy (1, 4) and the two lists (1–3); the replaceable scripts too | Position and type fixed forever; every value but field 0 kept across a rotation |
+  | Core | 0 logic hash, 1 `deactivated`, 2 admin, 3 power-users list id, 4 minting authority | The scripts that can never be redeployed: the GlobalState proxy (0), the minting proxy (1, 4) and the two lists (0–3: the power-users list 1 and 2, the denylist 0–3); the replaceable scripts too | Position and type fixed forever; every value but field 0 kept across a rotation |
   | Pinned | 5 `network_id`, 6 `upgrades_locked` | 5: the minting authority and the transfer and seizure logic, for KYC proofs; 6: the GlobalState logic and the minting authority, by position | Position, type and value kept across a rotation |
   | Free | 7 `transfers_paused`, 8 `mintable_amount`, 9 denylist list id, 10 `security_info`, 11 trusted entities, 12 member root, 13/14 sender/receiver KYC flags | The GlobalState logic, the minting authority's `MintBurn` and the transfer and seizure logic | Admin-owned configuration: a rotation may edit, shorten or extend it, vetted by the incoming logic |
 
@@ -442,7 +442,12 @@ deactivation.
 
 #### Upgrading a running deployment in place
 
-A redeployment (burn and re-mint) needs none of this. To upgrade a running deployment in place:
+The steps below are for a release that keeps the datum layout and replaces the GlobalState logic,
+the minting authority and the seizure logic, as the [role
+refusals](documents/security/security-fixes.md#the-role-refusals-no-schema-change-four-moved-hashes)
+did. A successor logic that reshapes the free zone follows the two-transaction order under
+*Reshaping the free zone needs new readers first*, above, instead. A redeployment (burn and
+re-mint) needs none of this. To upgrade a running deployment in place:
 
 1. Register the stake credentials of the new GlobalState logic, minting authority and seizure
    logic.
@@ -841,14 +846,14 @@ above all, runs in every metadata update.
 
 Figures below are measured with `aiken bench` (`aiken bench -m "transfer_logic_script.{..}"
 --max-size 40`; the per-test execution units `aiken check -D` prints are the other source) against
-the current, cost-optimised implementation, and were all re-measured on 2026-11-12 under Aiken
-v1.1.24 (the GlobalState proxy and logic figures again on 2026-11-13). In the bullets, a single
-transaction's figure is a named test's execution units; a per-party increment is the slope of the
-named bench from `n = 1` to `n = 4`, halved where each step adds a sender and a destination. They
-are for this deployment's scripts alone — the CIP-113 base layer shares the same per-transaction
-budget, 10 000 M CPU / 14 M memory, and **memory is the binding axis**.
+the current, cost-optimised implementation, and were re-measured on 2026-11-26 under Aiken v1.1.24,
+except the attestation KYC increment and the redeemer sizes, last measured on 2026-11-12. In the
+bullets, a single transaction's figure is a named test's execution units; a per-party increment is
+the slope of the named bench from `n = 1` to `n = 4`, halved where each step adds a sender and a
+destination. They are for this deployment's scripts alone — the CIP-113 base layer shares the same
+per-transaction budget, 10 000 M CPU / 14 M memory, and **memory is the binding axis**.
 
-* **Ordinary transfer**, denylist-only, one sender and one destination: ≈ 0.59 M mem / 0.18 G CPU
+* **Ordinary transfer**, denylist-only, one sender and one destination: ≈ 0.60 M mem / 0.18 G CPU
   (`transfer_succeeds_when_clean`). Each further party on a side that cites the same denylist
   covering node as the party before it adds ≈ 0.10 M mem / 33 M CPU
   (`transfer_cost_by_party_count_shared_node`) — the node is authenticated once per run of adjacent
@@ -878,17 +883,20 @@ node; `seizure_cost_by_destination_count`: one seized input, `n` destinations, d
 
 | n | transfer mem | transfer CPU | seizure mem | seizure CPU |
 |---:|---:|---:|---:|---:|
-| 1 | 638,140 | 194,503,128 | 608,725 | 189,066,762 |
-| 4 | 1,213,540 | 386,099,118 | 853,831 | 273,816,978 |
-| 8 | 2,052,996 | 696,920,846 | 1,216,767 | 414,497,470 |
-| 16 | 4,010,116 | 1,515,110,094 | 2,081,743 | 794,131,350 |
+| 1 | 640,960 | 195,719,758 | 610,353 | 189,633,414 |
+| 4 | 1,216,360 | 387,315,748 | 855,459 | 274,383,630 |
+| 8 | 2,055,816 | 698,137,476 | 1,218,395 | 415,064,122 |
+| 16 | 4,012,936 | 1,516,326,724 | 2,083,371 | 794,698,002 |
 
-What moved since the previous measurement: readers no longer re-check a list element's address (see
-[What is relied on from the linked-list library](#what-is-relied-on-from-the-linked-list-library)),
-so every row is 9,816 mem / 3,392,805 CPU cheaper for a transfer and 8,884 mem / 3,167,142 CPU for a
-seizure — once per transaction here, because these benches authenticate one element — and a party
-that authenticates a different node saves about 4.6 K mem more. The bullets above had predated the
-Aiken v1.1.24 bump; the redeemer sizes and the KYC increment did not move.
+What moved since the previous measurement, the "before" column of the Cost table in [§22 of the
+security notes](documents/security/security-fixes.md#22-a-rotation-could-rewrite-the-datum-and-a-list-could-never-be-replaced):
+readers no longer re-check a list element's address (see [What is relied on from the linked-list
+library](#what-is-relied-on-from-the-linked-list-library)), and the GlobalState fields moved to the
+pinned-zone layout. Together they make every row 6,996 mem / 2,176,175 CPU cheaper for a transfer
+and 7,256 mem / 2,600,490 CPU for a seizure — once per transaction here, because these benches
+authenticate one element — and each further element authenticated saves about 4.1 K mem more
+(`transfer_cost_by_party_count_alternating_nodes`). The bullets above had predated the Aiken
+v1.1.24 bump; the redeemer sizes and the KYC increment did not move.
 
 > **Conservative maxima, at 25% of the budget:** ordinary transfer ≤ 14 unique parties per side
 > denylist-only, ≤ 8 per side with attestation KYC on both sides; seizure ≤ 26 destinations
@@ -910,28 +918,28 @@ transaction input (each input before it adds about 11.5 K mem); the transfer and
 benches above build theirs in the bench body, which adds the fixture's cost to their figures.
 
 Per mint or burn, whatever the destination count: the minting proxy 81,539 mem / 30,040,763 CPU, the
-GlobalState proxy and logic 275,023 mem / 118,390,209 CPU.
+GlobalState proxy and logic 284,582 mem / 121,561,330 CPU.
 
 | n | authority mem | authority CPU | whole mint mem | whole mint CPU |
 |---:|---:|---:|---:|---:|
-| 1 | 447,744 | 153,878,746 | 804,306 | 302,309,718 |
-| 4 | 714,339 | 254,656,270 | 1,070,901 | 403,087,242 |
-| 8 | 1,110,371 | 417,689,230 | 1,466,933 | 566,120,202 |
-| 16 | 2,041,539 | 842,028,046 | 2,398,101 | 990,459,018 |
+| 1 | 453,972 | 156,086,842 | 820,093 | 307,688,935 |
+| 4 | 722,451 | 258,084,322 | 1,088,572 | 409,686,415 |
+| 8 | 1,120,995 | 422,743,890 | 1,487,116 | 574,345,983 |
+| 16 | 2,057,187 | 850,335,922 | 2,423,308 | 1,001,938,015 |
 
 `mint_cost_by_destination_count` is one `MintBurn` to `n` distinct destinations, denylist-only,
 every destination citing the empty denylist root; "whole mint" adds the two constant figures above.
-A burn (`burn_cost`, no destinations): authority 250,303 mem / 87,284,101 CPU, whole burn 606,865
-mem / 235,715,073 CPU. Sixteen destinations use about 17% of the memory budget before redeemer
+A burn (`burn_cost`, no destinations): authority 256,203 mem / 89,133,545 CPU, whole burn 622,324
+mem / 240,735,638 CPU. Sixteen destinations use about 17% of the memory budget before redeemer
 decoding, somewhat more with it; the CIP-113 base layer's own scripts in the same transaction are
 not included.
 
-What moved since the previous measurement: the minting proxy is 5,128 mem / 1,560,820 CPU cheaper,
-because `mintable_amount` left the core it decodes; the GlobalState proxy and logic, last given here
-as 275,823 mem / 118,518,209 CPU, now cost 800 mem / 128,000 CPU less; the authority is 5,684 mem /
-2,202,420 CPU cheaper at one destination and 71,564 mem / 25,835,985 CPU at sixteen, because a
-destination's denylist element is no longer address-checked; the authority's burn is 1,292 mem /
-626,849 CPU cheaper.
+What moved since the previous measurement, the same "before" column of §22's Cost table: the
+minting proxy is 5,128 mem / 1,560,820 CPU cheaper, because `mintable_amount` left the core it
+decodes; the GlobalState proxy and logic cost 12,959 mem / 4,167,843 CPU more; the authority costs
+544 mem / 5,676 CPU more at one destination and 55,916 mem / 17,528,109 CPU less at sixteen, because
+a destination's denylist element is no longer address-checked while the GlobalState fields it reads
+moved to the pinned-zone layout; the authority's burn costs 4,608 mem / 1,222,595 CPU more.
 
 ## KYC proof formats
 
