@@ -1151,7 +1151,7 @@ address has that many tokens frozen; which ones does not matter".
    covered the rule with a dedicated walk; the shipped fold computes the same `spent` (bare hash,
    security token only), and its `expect` cannot trap where the sender fold has not already.
 2. *Full freeze unchanged.* `None` rejects `h` as a sender and as every kind of destination.
-3. *Exact membership.* A party's element is authenticated (list policy from GlobalState field 7,
+3. *Exact membership.* A party's element is authenticated (list policy from GlobalState field 9,
    list spend address pinned) and is either the party's own node or covers it — never both, since
    keys are unique and strictly ascending and `covers_key` is strict.
 4. *Writes are strict, reads fail closed.* Writers `expect` a well-formed `Denylist`; a reader that
@@ -1487,18 +1487,18 @@ is the quantity of `security_asset_name` minted under the authority's compile-ti
 burn. GlobalState's continuing output, at the redeemer's `global_state_output_index`, must have:
 
 * the spent GlobalState input's address and non-ADA value;
-* a datum equal to the input datum except field 6 (`mintable_amount`), written as `in − delta`;
-* a field 6 of at least 0.
+* a datum equal to the input datum except field 8 (`mintable_amount`), written as `in − delta`;
+* a field 8 of at least 0.
 
-The datum is compared as Data, so every other field — core, tail and appended — is pinned. The
+The datum is compared as Data, so every other field, fields after field 14 included, is pinned. The
 debit is the last conjunct of `MintBurn`, so every other refusal fires first.
 
 `MintSecurity` now only permits that write: it requires a non-zero mint of the security token, and
-field 6 (still an Int) is the only field that may change. It does not count.
+field 8 (still an Int) is the only field that may change. It does not count.
 
 This change also moved `mintable_amount` into the frozen core, at field 5. Historical: §22 took it
-out again, to field 6 (`transfers_paused` is field 5), because no permanent script reads it. The
-outgoing side of a GlobalState logic rotation keeps its value unchanged either way.
+out again, because no permanent script reads it; it is now field 8, in the free zone, which a
+rotation leaves to the incoming logic (this version's incoming side refuses a changed value).
 
 The zero-amount refusal lives in the minting authority's `verify_mint_or_burn`
 ([§18](#18-scripts-that-always-run-could-sign-for-a-role)); its behaviour is unchanged.
@@ -1519,6 +1519,8 @@ it, `RotateMintingScript` is closed, so the installed authority and its debit ar
 With this repository's minting authority installed, every mint or burn of the security token is debited from `mintable_amount` in the same transaction, whichever GlobalState logic is installed: the authority's `MintBurn` checks it. A replacement authority must keep the debit; nothing frozen re-checks it.
 
 That is not a promise that no rotation can change the cap. A write of `mintable_amount` outside a mint or burn is a cap amendment, governed by the installed GlobalState logic: this repository's logic allows only `SetMintableAmount`, admin-signed, until `LockUpgrades`, and never beside a mint or burn.
+Before `LockUpgrades`, a rotation whose incoming logic accepts a changed `mintable_amount` is a
+second such path; this version's incoming side refuses one.
 
 `LockUpgrades` is enforced by the installed GlobalState logic itself, and the registry-upgrade lock by the installed minting authority, so after it the cap and the rules are final only if both are reviewed builds of this repository: before locking, check datum fields 0 and 4 against rebuilds.
 See the README's [deployment checklist](../../README.md#deployment-checklist).
@@ -1609,8 +1611,11 @@ In `validators/global_state_logic_tests.ak`:
   `mint_security_rejects_a_retyped_mintable_amount`,
   `mint_security_allows_security_token_input_and_output`, `mint_security_requires_a_security_mint`
   and `zero_mint_mint_security_cannot_move_the_counter`;
-* the rotation pin on `mintable_amount` (field 6) —
-  `rotate_gs_logic_fails_when_the_mintable_amount_changes`.
+* the rotation rule for `mintable_amount` (field 8). The outgoing side's pin on it is gone: it now
+  pins only fields 0–6, and between two builds of this version the incoming side's strict
+  equality, which refuses a changed value, keeps it instead —
+  `rotate_gs_logic_outgoing_allows_a_changed_mintable_amount`
+  ([§22](#22-a-rotation-could-rewrite-the-datum-and-a-list-could-never-be-replaced)).
 
 In `validators/minting_logic_script.ak`, the delegation — `succeeds_when_the_named_authority_runs`,
 `succeeds_when_global_state_is_only_referenced`, `fails_without_the_authority_withdrawal`,
@@ -1625,8 +1630,8 @@ core).
 ## 22. A rotation could rewrite the datum, and a list could never be replaced
 
 **Severity: hardening.** Five gaps in how GlobalState and the two lists were tied together, changed
-2026-11. Every validator hash except `global_state_proxy`'s moves, so this is a new token (see
-[what this changes for off-chain](#the-2026-11-append-only-datum-and-self-pinning-lists-a-new-token)).
+2026-11. Every validator hash except `global_state_proxy`'s moves, so this is a new token; see
+[what changes off-chain](#the-2026-11-pinned-zone-datum-and-self-pinning-lists-a-new-token).
 
 ### (a) A rotation could rewrite any field after the core
 
@@ -1637,36 +1642,89 @@ could rewrite the trusted entities, the KYC flags, the member root, the denylist
 `network_id`, the pause flag or the upgrade lock as a side effect of the rotation itself, with one
 admin signature and no action of its own.
 
-**The fix.** The datum is append-only. The outgoing side requires the output datum to be
-constructor 0 and its first N fields, N the input datum's field count, to equal the input's fields
-unchanged except field 0, which names the new logic. Fields appended after those N are allowed and
-belong to the new logic; a shorter output, a dropped, reordered or retyped field, or a changed value
-is refused. A field that falls out of use is set to its type's empty value by a later logic, never
-dropped or retyped; a real redesign of the datum is a new deployment.
+**The fix.** The datum has three zones: the core (fields 0–4), the pinned zone (5 `network_id`, 6
+`upgrades_locked`) and the free zone (7–14: `transfers_paused`, `mintable_amount`, the denylist
+policy, `security_info`, the trusted entities, the member root and the two KYC flags). The outgoing
+side requires the output datum to be constructor 0 and its first 7 fields, the core and the pinned
+zone, to equal the input's unchanged except field 0, which names the new logic. A shorter output,
+or a dropped, reordered, retyped or changed field among those 7, is refused. Fields 7 onward
+belong to the new logic, which may edit, shorten or extend them; its incoming side vets what it is
+handed, and this version's accepts only the input with field 0 rewritten. `network_id` is pinned
+because it has no setter and is bound into every KYC proof against cross-network replay, so a
+rotation free to rewrite it would add a power over it that no action grants. `upgrades_locked` is
+pinned because two scripts read it by position, the GlobalState logic and the minting authority's
+`UpgradeRegistryNode`: a successor that moved it could leave the authority reading False after
+`LockUpgrades`.
 
-**The limit.** The outgoing logic enforces this in the rotation transaction only. After that, the
-installed logic governs, so each version must carry the check into its own rotation (invariant 4 of
-`validators/global_state_logic.ak`). The rule is absolute only after `LockUpgrades`.
+The replaceable readers — `MintBurn`'s mint path and the transfer and seizure logic — decode all 15
+fields strictly and ignore anything after field 14; `MintBurn` reads fields 5, 8, 9, 11, 12 and 14.
+So retyping, reordering or shortening any of fields 7–14 needs successor readers first, in a
+coordinated redeploy before `LockUpgrades`. `Register` and `UpgradeRegistryNode` decode only
+fields 0–6, so a reshaped free zone does not stop them, and an authority's `UpgradeRegistryNode`
+can share a transaction with the rotation (README, *Upgrading and locking the rules*).
 
-**Pinned by** `rotate_gs_logic_outgoing_refuses_a_changed_transfers_paused`,
-`rotate_gs_logic_fails_when_the_mintable_amount_changes`,
-`rotate_gs_logic_outgoing_refuses_a_changed_denylist_linked_list_policy_id`,
-`rotate_gs_logic_outgoing_refuses_a_changed_security_info`,
-`rotate_gs_logic_outgoing_refuses_a_changed_trusted_entity_vkeys`,
-`rotate_gs_logic_outgoing_refuses_a_changed_member_root_hash`,
-`rotate_gs_logic_outgoing_refuses_a_changed_requires_sender_kyc`,
-`rotate_gs_logic_outgoing_refuses_a_changed_requires_receiver_kyc`,
+**The limit.** The outgoing logic enforces the core and the pinned zone in the rotation transaction
+only. After that, the installed logic governs, so each version must carry the check into its own
+rotation (invariant 4 of `validators/global_state_logic.ak`), and its `LockUpgrades` must write
+field 6 (invariant 2). The rule is absolute only after `LockUpgrades`. Before it, a rotation whose
+incoming logic accepts a changed free field is an admin-signed write of that field,
+`mintable_amount` included; this version's incoming side refuses one. A logic that reshaped fields
+7 onward cannot rotate back to this version in one step, because this version's incoming side
+decodes its input strictly: it must first restore this layout through its own action, or go
+through a bridge logic. That fails closed.
+
+**Pinned by**, for the free zone, the acceptances
+`rotate_gs_logic_outgoing_allows_a_changed_transfers_paused`,
+`rotate_gs_logic_outgoing_allows_a_changed_mintable_amount`,
+`rotate_gs_logic_outgoing_allows_a_changed_denylist_linked_list_policy_id`,
+`rotate_gs_logic_outgoing_allows_a_changed_security_info`,
+`rotate_gs_logic_outgoing_allows_a_changed_trusted_entity_vkeys`,
+`rotate_gs_logic_outgoing_allows_a_changed_member_root_hash`,
+`rotate_gs_logic_outgoing_allows_a_changed_requires_sender_kyc`,
+`rotate_gs_logic_outgoing_allows_a_changed_requires_receiver_kyc`,
+`rotate_gs_logic_outgoing_allows_a_retyped_free_field`,
+`rotate_gs_logic_outgoing_allows_a_dropped_last_field`,
+`rotate_gs_logic_outgoing_allows_an_appended_field`,
+`rotate_gs_logic_outgoing_allows_two_appended_fields` and
+`rotate_gs_logic_outgoing_accepts_the_pinned_zone_alone`, each of which also shows this version's
+incoming side refusing the change; for the pinned zone and the core, the refusals
 `rotate_gs_logic_outgoing_refuses_a_changed_network_id`,
 `rotate_gs_logic_outgoing_refuses_a_changed_upgrades_locked`,
-`rotate_gs_logic_outgoing_refuses_a_dropped_last_field`,
+`rotate_gs_logic_outgoing_refuses_a_retyped_pinned_zone`,
+`rotate_gs_logic_outgoing_refuses_a_six_field_output`,
 `rotate_gs_logic_outgoing_refuses_another_constructor`,
-`rotate_gs_logic_outgoing_refuses_a_reshaped_tail`,
-`rotate_gs_logic_outgoing_refuses_a_retyped_tail_field` and
-`rotate_gs_logic_outgoing_refuses_the_core_alone`, with the controls
-`rotate_gs_logic_outgoing_allows_an_appended_field` and
-`rotate_gs_logic_outgoing_allows_two_appended_fields`, all in
-`validators/global_state_logic_tests.ak`. The earlier tests that let a rotation change or drop a
-field became these refusals.
+`rotate_gs_logic_fails_when_deactivated_changes`, `rotate_gs_logic_fails_when_the_admin_changes`,
+`rotate_gs_logic_fails_when_the_power_users_list_changes`,
+`rotate_gs_logic_fails_when_the_minting_script_changes` and
+`rotate_gs_logic_fails_when_a_core_field_is_retyped`, with the control
+`rotate_gs_logic_outgoing_refuses_the_core_alone`; and for the incoming side
+`rotate_gs_logic_incoming_accepts_only_field_0_rewritten`,
+`rotate_gs_logic_incoming_rejects_another_change`,
+`rotate_gs_logic_incoming_rejects_a_changed_requires_receiver_kyc`,
+`rotate_gs_logic_incoming_rejects_an_appended_field` and
+`rotate_gs_logic_incoming_refuses_an_input_it_cannot_decode`, all in
+`validators/global_state_logic_tests.ak`. The zone boundaries are pinned by
+`gs_layout_is_core_then_pinned_then_free` (`lib/types/global_state.ak`). The earlier refusals of a
+changed, retyped or dropped free field became these acceptances.
+
+**The authority's pinned read.** `Register` and `UpgradeRegistryNode` read GlobalState through
+`resolve_global_state_pinned`, which decodes only fields 0–6, so a free zone a later logic reshaped
+never stops a registration or a registry-node upgrade, and the lock is read at field 6. Pinned by
+`register_accepts_a_global_state_with_a_reshaped_free_tail` and
+`upgrade_accepts_a_global_state_with_a_reshaped_free_tail` (`validators/minting_authority.ak`), and
+`decode_global_state_pinned_reads_the_pinned_zone_of_a_v1_datum`,
+`decode_global_state_pinned_ignores_a_reshaped_free_tail`,
+`decode_global_state_pinned_rejects_a_six_field_datum`,
+`decode_global_state_pinned_rejects_another_constructor` and
+`decode_global_state_pinned_rejects_upgrades_locked_as_an_int` (`lib/types/global_state.ak`).
+
+**The logic is never its own minting authority.** Every action but genesis, the incoming side of a
+rotation included, refuses an input whose `minting_script_credential_hash` is the logic's own hash:
+the minting proxy accepts the logic's withdrawal as the authority's run, so `MintSecurity` alone
+would then satisfy it (invariant 5). Pinned by
+`logic_fails_when_the_minting_authority_is_its_own_hash` and
+`rotate_gs_logic_incoming_fails_when_the_minting_authority_is_its_own_hash`
+(`validators/global_state_logic_tests.ak`).
 
 ### (b) `mintable_amount` sat in the core though no permanent script read it
 
@@ -1677,16 +1735,19 @@ non-Int there, although it never uses it.
 **The fix.** The core is chosen by one criterion: it is exactly what the scripts that can never be
 redeployed read after genesis — the GlobalState proxy (field 0), the minting proxy (`deactivated`
 and field 4) and the two lists (fields 0–3). That is fields 0–4 (`GlobalStateCore`).
-`transfers_paused` is field 5 again and `mintable_amount` field 6; no permanent script reads either.
-Like every field, `mintable_amount` keeps its position, its Int type and, across a rotation, its
-value (a), and the replaceable readers decode it as before. The minting proxy no longer decodes it,
-which makes every mint and burn cheaper (Cost, below).
+`mintable_amount` is field 8, outside the pinned zone, in the free zone (a): no permanent script
+reads it. A rotation no longer pins it; this version's incoming side refuses a changed value, and
+`MintSecurity` keeps it an Int. The replaceable readers decode it as before. Moving it 2 list steps
+later, from field 6 to field 8, costs about 28 lovelace per by-index read, which is negligible. The
+minting proxy no longer decodes it, which makes the proxy cheaper on every mint and burn (Cost,
+below).
 
 **Pinned by** `gs_getters_read_correct_fields` (the field-order tripwire, in
-`lib/types/global_state.ak`), `decode_global_state_core_reads_the_core_of_a_v1_datum`,
+`lib/types/global_state.ak`), `gs_layout_is_core_then_pinned_then_free`,
+`decode_global_state_core_reads_the_core_of_a_v1_datum`,
 `decode_global_state_core_accepts_the_core_alone` and
 `decode_global_state_core_rejects_a_short_core` (same file),
-`rotate_gs_logic_fails_when_the_mintable_amount_changes` and
+`rotate_gs_logic_outgoing_allows_a_changed_mintable_amount` and
 `mint_security_rejects_a_retyped_mintable_amount` (`validators/global_state_logic_tests.ak`).
 
 ### (c) The list `Init` could not pin its root
@@ -1718,7 +1779,7 @@ checked the element's address against a compile-time copy of the list spend hash
   script. The list mints count no inputs of their own.
 * There is no cycle: list spend (GlobalState policy) → list mint (GlobalState policy, one-shot
   input, list spend hash) → list policy id → GlobalState genesis datum.
-* Readers authenticate an element by its policy id alone, read from field 3 or 7. The
+* Readers authenticate an element by its policy id alone, read from field 3 or 9. The
   reader-side address pin and its two parameters are gone from every validator (see §3).
 
 **Pinned by**, for `Init`: `power_users_init_refuses_a_root_at_a_wallet`,
@@ -1781,16 +1842,16 @@ For every list path refusing to move a list NFT off its list script, each with a
 
 ### (d) A list could never be replaced
 
-**Before.** Fields 3 and 7 were written at genesis and no action changed them. With readers
-authenticating by policy id alone, the policy id is a list's only identity, so a list with a bug
-could never be replaced.
+**Before.** The two list policy ids, then fields 3 and 7, were written at genesis and no action
+changed them. With readers authenticating by policy id alone, the policy id is a list's only
+identity, so a list with a bug could never be replaced.
 
 **The fix.** `MigrateLists { new_power_user_linked_list_policy_id,
 new_denylist_linked_list_policy_id }`, appended as the last `GlobalStateSpendAction` constructor
 (index 15) so no existing index moves, rewrites both fields in one write. Its redeemer has two
 fields, the two new policy ids. It checks only five things: the admin's signature; upgrades not
 locked; both new ids 28 bytes long; at least one id different from its current value; and the output
-datum equal to the input with fields 3 and 7 replaced, nothing else changed or appended. The guards
+datum equal to the input with fields 3 and 9 replaced, nothing else changed or appended. The guards
 common to every action — terminal guard, security token untouched, datum cap, address, NFT, value,
 no reference script — apply unchanged. `LockUpgrades` closes it (invariants 2 and 11 of
 `validators/global_state_logic.ak`). It does not check the new lists' roots, addresses, contents or
@@ -1821,8 +1882,10 @@ code, so they were removed.
 ### (e) No list built from this repository could be created after genesis
 
 **Before.** Each list mint's only creation branch, `Init`, required the GlobalState minted in the
-same transaction to name the new policy. After genesis only `MigrateLists` writes fields 3 and 7, so
-no new instance of this repository's list code could ever be initialised and switched to.
+same transaction to name the new policy. After genesis GlobalState is never minted again, and
+fields 3 and 9 change only through `MigrateLists` (field 9 also through a rotation an incoming logic
+accepts), so no new instance of this repository's list code could ever be initialised and switched
+to.
 
 **The fix.**
 
@@ -1913,16 +1976,16 @@ change. Memory / CPU units:
 
 | | before (mem / CPU) | after | change |
 |---|---|---|---|
-| transfer bench, `n = 1` (`transfer_cost_by_party_count`) | 647,956 / 197,895,933 | 638,140 / 194,503,128 | −9,816 / −3,392,805 |
-| seizure bench, `n = 1` (`seizure_cost_by_destination_count`) | 617,609 / 192,233,904 | 608,725 / 189,066,762 | −8,884 / −3,167,142 |
+| transfer bench, `n = 1` (`transfer_cost_by_party_count`) | 647,956 / 197,895,933 | 640,960 / 195,719,758 | −6,996 / −2,176,175 |
+| seizure bench, `n = 1` (`seizure_cost_by_destination_count`) | 617,609 / 192,233,904 | 610,353 / 189,633,414 | −7,256 / −2,600,490 |
 | minting proxy, per mint or burn | 86,667 / 31,601,583 | 81,539 / 30,040,763 | −5,128 / −1,560,820 |
-| GlobalState proxy and logic, `MintSecurity` | 271,623 / 117,393,487 | 275,023 / 118,390,209 | +3,400 / +996,722 |
-| minting authority, mint, 1 destination | 453,428 / 156,081,166 | 447,744 / 153,878,746 | −5,684 / −2,202,420 |
-| minting authority, mint, 16 destinations | 2,113,103 / 867,864,031 | 2,041,539 / 842,028,046 | −71,564 / −25,835,985 |
-| minting authority, burn | 251,595 / 87,910,950 | 250,303 / 87,284,101 | −1,292 / −626,849 |
-| whole mint, 1 destination | 811,718 / 305,076,236 | 804,306 / 302,309,718 | −7,412 / −2,766,518 |
-| whole mint, 16 destinations | 2,471,393 / 1,016,859,101 | 2,398,101 / 990,459,018 | −73,292 / −26,400,083 |
-| whole burn | 609,885 / 236,906,020 | 606,865 / 235,715,073 | −3,020 / −1,190,947 |
+| GlobalState proxy and logic, `MintSecurity` | 271,623 / 117,393,487 | 284,582 / 121,561,330 | +12,959 / +4,167,843 |
+| minting authority, mint, 1 destination | 453,428 / 156,081,166 | 453,972 / 156,086,842 | +544 / +5,676 |
+| minting authority, mint, 16 destinations | 2,113,103 / 867,864,031 | 2,057,187 / 850,335,922 | −55,916 / −17,528,109 |
+| minting authority, burn | 251,595 / 87,910,950 | 256,203 / 89,133,545 | +4,608 / +1,222,595 |
+| whole mint, 1 destination | 811,718 / 305,076,236 | 820,093 / 307,688,935 | +8,375 / +2,612,699 |
+| whole mint, 16 destinations | 2,471,393 / 1,016,859,101 | 2,423,308 / 1,001,938,015 | −48,085 / −14,921,086 |
+| whole burn | 609,885 / 236,906,020 | 622,324 / 240,735,638 | +12,439 / +3,829,618 |
 
 The transfer and seizure savings are the same at every `n` on those benches, which authenticate one
 denylist element; each further element authenticated saves about 4.6 K mem more.
@@ -1932,19 +1995,19 @@ Compiled sizes of the unapplied scripts (`compiledCode` in `plutus.json`), in by
 | Validator | Before | After |
 |---|---:|---:|
 | `minting_logic_validator` | 790 | 780 (−10) |
-| `minting_authority_validator` | 9,279 | 9,186 (−93) |
-| `global_state_logic` | 5,742 | 5,938 (+196) |
-| `transfer_logic_validator` | 7,233 | 7,175 (−58) |
-| `third_party_transfer_logic_validator` | 7,440 | 7,341 (−99) |
+| `minting_authority_validator` | 9,279 | 9,372 (+93) |
+| `global_state_logic` | 5,742 | 5,926 (+184) |
+| `transfer_logic_validator` | 7,233 | 7,187 (−46) |
+| `third_party_transfer_logic_validator` | 7,440 | 7,355 (−85) |
 | `denylist.mint` | 5,772 | 4,699 (−1,073) |
 | `denylist_validator` | 2,907 | 2,802 (−105) |
 | `power_users.mint` | 5,105 | 4,089 (−1,016) |
 | `power_users_validator` | 2,311 | 2,253 (−58) |
-| `global_state_mint_validator` | 2,335 | 2,335 |
+| `global_state_mint_validator` | 2,335 | 2,327 (−8) |
 | `global_state_proxy` | 424 | 424 |
 
 The genesis transaction's scripts (both list mints, the GlobalState mint and `global_state_logic`)
-shrink from ≈ 19.0 KB to ≈ 17.1 KB, unapplied; that is still above the 16 KiB transaction limit, so
+shrink from ≈ 19.0 KB to ≈ 17.0 KB, unapplied; that is still above the 16 KiB transaction limit, so
 they are still published as reference scripts before genesis.
 
 ---
@@ -2203,7 +2266,7 @@ weakens the gate. But nothing works until off-chain moves:
    `valid_until_ms ‖ security_policy_id ‖ network_id`. Use the exported encoders. Rebuild the root
    **before** calling `UpdateMemberRootHash`.
 
-### The 2026-11 append-only datum and self-pinning lists: a new token
+### The 2026-11 pinned-zone datum and self-pinning lists: a new token
 
 [§22](#22-a-rotation-could-rewrite-the-datum-and-a-list-could-never-be-replaced) changes parameters,
 the datum order and one redeemer.
@@ -2215,15 +2278,23 @@ the datum order and one redeemer.
   validator: `global_state_logic` has four parameters, `transfer_logic_validator` and
   `third_party_transfer_logic_validator` three, and `minting_authority_validator` seven. The
   README's *Parameter order* table lists them.
-* **Datum, breaking.** The core is fields 0–4. `transfers_paused` is field 5 and `mintable_amount`
-  field 6 again; every other field keeps its index. A rotation now keeps every field but field 0
-  and may only append.
+* **Datum, breaking.** Three zones: the core, fields 0–4; the pinned zone, 5 `network_id` and 6
+  `upgrades_locked`; the free zone, 7 `transfers_paused`, 8 `mintable_amount`, 9 the denylist
+  policy, 10 `security_info`, 11 the trusted entities, 12 the member root and 13/14 the
+  sender/receiver KYC flags. Against the previous layout, `mintable_amount` moves from 5 to 8 and
+  `transfers_paused` from 6 to 7, fields 7–12 move to 9–14, `network_id` moves from 13 to 5 and
+  `upgrades_locked` from 14 to 6. The outgoing side of a rotation pins fields 0–6, apart from
+  field 0, and leaves 7 onward to the incoming logic, which may edit, shorten or extend them; this
+  version's incoming side accepts only the input with field 0 rewritten. Every action refuses an
+  input whose minting authority is the GlobalState logic's own hash.
 * **Redeemers.** `GlobalStateSpendAction` gains `MigrateLists {
   new_power_user_linked_list_policy_id, new_denylist_linked_list_policy_id }` at constructor 15; no
   other index moves. Both list `MintRedeemer` types are unchanged: `Init` serves at genesis and
   after it.
-* **Transaction shapes.** Mints and burns write `mintable_amount` at field 6. Each list root must
-  sit at `Script(list_script_hash)` at genesis, which the mints now enforce.
+* **Transaction shapes.** Mints and burns write `mintable_amount` at field 8. Each list root must
+  sit at `Script(list_script_hash)` at genesis, which the mints now enforce. The minting
+  authority's `Register` and `UpgradeRegistryNode` read only fields 0–6, so an
+  `UpgradeRegistryNode` can share a transaction with a rotation.
 * **Hashes.** Every validator hash except `global_state_proxy`'s moves, including both list policies
   and the issuance policy ID. This is a fresh genesis and a new token, with nothing to migrate.
 
@@ -2241,9 +2312,9 @@ redeemers and transaction shapes.
   unchanged.
 * **Datum, breaking.** At this change `mintable_amount` became field 5 and `transfers_paused` field
   6; they had been the other way round, and an old-layout datum failed closed because the core
-  decoder then required an Int at field 5. Historical: §22 swapped them back, so today
-  `transfers_paused` is field 5 and `mintable_amount` field 6; see
-  [below](#the-2026-11-append-only-datum-and-self-pinning-lists-a-new-token).
+  decoder then required an Int at field 5. Historical: §22 moved them again, so today
+  `transfers_paused` is field 7 and `mintable_amount` field 8; see
+  [below](#the-2026-11-pinned-zone-datum-and-self-pinning-lists-a-new-token).
 * **Redeemers.**
   * Minting authority: `Register { registry_node_output_index, global_state_ref_input_index }` at
     constructor 1, an index into `reference_inputs` (GlobalState is never spent at registration),
@@ -2255,7 +2326,7 @@ redeemers and transaction shapes.
   * The minting proxy's redeemer is unchanged: a bare `GlobalStateLocation`.
 * **Transaction shapes.**
   * Every mint and burn spends GlobalState and writes its continuing output with `mintable_amount`
-    (then field 5, now field 6) debited by the minted amount, checked by the minting authority.
+    (then field 5, now field 8) debited by the minted amount, checked by the minting authority.
   * Registration mints no supply; first issuance is a separate `MintBurn` transaction.
   * A CIP-68 registration mints its reference NFT.
 * **Hashes.** Every validator hash except `global_state_proxy`'s moves, including the list policies
@@ -2288,7 +2359,7 @@ redeemers and transaction shapes.
   policy id moves from first to second (README row 5 at the time). Its hash moves, and with it every
   script that pins it: transfer logic, third-party logic, minting authority (rows 8–10).
   (Historical: the 2026-11 change takes it back to one parameter; see
-  [below](#the-2026-11-append-only-datum-and-self-pinning-lists-a-new-token).)
+  [below](#the-2026-11-pinned-zone-datum-and-self-pinning-lists-a-new-token).)
 * **Proofs.** The per-party denylist index may name the party's own node (partially frozen) as
   well as a covering node. An unlisted party's proof is unchanged.
 * **Blueprint field names, breaking for generated types.** The per-party index fields lose

@@ -47,7 +47,7 @@ Register the applied stake credential of `global_state_logic` (its `publish` han
 `RegisterCredential`): the genesis transaction runs its withdraw-0, and a withdrawal from an
 unregistered credential fails at ledger phase 1. Publish `global_state_logic` and both list `mint`
 validators as reference-script UTxOs too. Genesis runs those three and the GlobalState mint,
-≈ 17.1 KB of scripts (unapplied), so they cannot all be inlined under the 16 KiB transaction limit.
+≈ 17.0 KB of scripts (unapplied), so they cannot all be inlined under the 16 KiB transaction limit.
 No transaction before genesis may spend one of the three reserved one-shot inputs, so exclude them
 from coin selection: their output references are baked into the mint parameters, and spending one
 means choosing a new input and re-applying every parameter that depends on it.
@@ -96,7 +96,7 @@ its stake credential must be registered first (§0). That proves the script runs
 `max_global_state_datum_bytes` accepts the genesis datum, not that it is the right script: rebuild
 `global_state_logic` from source at a pinned commit with every parameter and compare its hash with
 field 0 before signing. Each list's `Init` reads no GlobalState, so nothing on chain ties fields 3
-and 7 to this repository's list mints: the GlobalState mint requires that the two policy IDs they
+and 9 to this repository's list mints: the GlobalState mint requires that the two policy IDs they
 name are 28 bytes long and differ, and that both policies mint in this transaction, which any policy
 can do. So the off-chain check is load-bearing: assert that the two list policy IDs are distinct and
 equal the hashes of the list mints applied with their own spend hashes. The datum's
@@ -323,15 +323,15 @@ base layer's issuance logic needs a registry proof. The minting proxy does not r
 referenced, not spent. Besides the GlobalState logic, invoke the minting proxy and the minting
 authority as zero-value withdrawals — three withdrawals in all.
 
-**The continuing GlobalState datum.** Write it as the input datum's Data with only field 6,
+**The continuing GlobalState datum.** Write it as the input datum's Data with only field 8,
 `mintable_amount`, replaced by `in − minted`, where `in` is the input's `mintable_amount` and
 `minted` the signed ledger quantity of `security_asset_name` minted under the issuance policy; a
 burn's negative amount raises it. The minting authority's `MintBurn` refuses a different value or a
-result below zero, any other changed field (appended fields included), and a changed address or
-non-ADA value. Lovelace may change. A builder that round-trips the datum through a typed v1 record
-drops appended fields and is refused. `MintSecurity` accepts only a transaction that mints or burns
-the security token, and in which field 6 alone changed; it permits that write and does not check
-the amount.
+result below zero, any other changed field (fields a later logic added after field 14 included),
+and a changed address or non-ADA value. Lovelace may change. A builder that round-trips the datum
+through a typed v1 record drops any field after field 14 and is refused. `MintSecurity` accepts
+only a transaction that mints or burns the security token, and in which field 8 alone changed; it
+permits that write and does not check the amount.
 
 ```aiken
 // Minting proxy withdraw redeemer (a GlobalStateLocation)
@@ -477,26 +477,47 @@ commit with every parameter and check that its hash equals the `new_global_state
 will sign — on chain, the current logic proves only that the new script runs with the rotation
 redeemer, not that it is a correct GlobalState logic. Register its stake credential in an
 **earlier** transaction (registering and withdrawing in one transaction does not work), and dry-run
-the rotation, one `MintSecurity` and a rotation back on an emulator or preprod. Then spend
-GlobalState, signed by the admin, with one `GlobalStateSpendRedeemer { global_state_output_index,
-action: RotateGlobalStateScript { new_global_state_script_hash } }` (action constructor index 14) as
-the redeemer of **both** withdrawals, the current logic's (old field 0) and the new one's: the
-current logic requires the two to be identical, index included. The continuing output stays at the
-proxy with the same non-ADA value; its datum has field 0 set to the new hash. The datum is
-**append-only**: the current logic requires the output datum to be constructor 0 and its first N
-fields, N the input's field count, to equal the input's except field 0. So a rotation changes no
-other field: none may be dropped, reordered, retyped or rewritten. Fields appended after the input's
-are the new logic's to accept. The core, fields 0–4 (logic hash, `deactivated`, admin, power-users
-list policy, minting-authority hash), is what the proxy, the minting proxy and both lists read, and
-they can never be redeployed, so its position and type are fixed forever. A field that falls out of
-use is set to its type's empty value by a later logic, never dropped or retyped. The current logic
-enforces this in the rotation transaction only; each later version must carry the check into its own
-rotation, so the rule is absolute only after `LockUpgrades`. This version, as the new logic, accepts
-exactly the input datum with field 0 rewritten. The new hash must differ from the admin and the
-minting authority. No security token may be minted, burned or spent in the same transaction.
-Off-chain readers can read every v1 field by position, and should ignore fields appended after field
-14 unless they know the installed logic's use of them. The v1 layout is `GlobalStateDatum`;
-`decode_global_state_core` is the on-chain core reader.
+the rotation, one `MintSecurity` and a rotation back on an emulator or preprod. A rotation back to
+this version needs an input it can decode: its incoming side accepts only that input with field 0
+rewritten, so a logic that reshaped fields 7 onward must first restore this version's layout
+through its own action, or rotate through a bridge logic that does; until then the rotation back
+is refused (it fails closed). Then spend GlobalState, signed by the admin, with one
+`GlobalStateSpendRedeemer { global_state_output_index, action: RotateGlobalStateScript {
+new_global_state_script_hash } }` (action constructor index 14) as the redeemer of **both**
+withdrawals, the current logic's (old field 0) and the new one's: the current logic requires the two
+to be identical, index included. The continuing output stays at the proxy with the same non-ADA
+value; its datum has field 0 set to the new hash. The datum has three zones, and the current logic
+requires the output datum to be constructor 0 and its first 7 fields, the core and the pinned zone,
+to equal the input's except field 0:
+
+| Zone | Fields | Rotation |
+|---|---|---|
+| Core | 0 logic hash, 1 `deactivated`, 2 admin, 3 power-users list policy, 4 minting-authority hash | Kept, apart from field 0; position and type fixed forever, because the proxy, the minting proxy and both lists read it and can never be redeployed |
+| Pinned | 5 `network_id`, 6 `upgrades_locked` | Kept: `network_id` binds every KYC proof to its network, and the GlobalState logic and the minting authority read the lock by position |
+| Free | 7 `transfers_paused`, 8 `mintable_amount`, 9 denylist policy, 10 `security_info`, 11 trusted entities, 12 member root, 13/14 sender/receiver KYC flags | The new logic's to accept, whether edited, shortened or extended |
+
+The current logic enforces this in the rotation transaction only; each later version must carry the
+check into its own rotation, so the rule is absolute only after `LockUpgrades`. This version, as the
+new logic, accepts exactly the input datum with field 0 rewritten. The new hash must differ from the
+admin and the minting authority. No security token may be minted, burned or spent in the same
+transaction.
+
+The minting authority's `MintBurn` and the transfer and seizure logic decode all 15 fields strictly
+and ignore anything after field 14, so a successor that retypes, reorders or shortens any of fields
+7–14 needs those readers replaced first, before `LockUpgrades`. `Register` and
+`UpgradeRegistryNode` decode only fields 0–6. The upgrade takes two transactions:
+
+1. `RotateMintingScript` to an authority built with the new transfer and seizure hashes. Until step
+   2 the datum keeps the old layout, and that authority reads it.
+2. One transaction carrying `RotateGlobalStateScript` and that authority's `UpgradeRegistryNode`,
+   which re-points the registry node at the new transfer and seizure scripts. They can share a
+   transaction because `UpgradeRegistryNode` reads only fields 0–6, which the rotation keeps.
+
+While this version is installed, off-chain readers can read every v1 field by position. After a
+rotation only fields 0–6 keep their v1 meaning: read fields 7 onward by the installed logic's
+layout, and ignore fields after field 14 unless they know the installed logic's use of them. The v1
+layout is `GlobalStateDatum`; `decode_global_state_core` is the on-chain core reader and
+`decode_global_state_pinned` reads fields 0–6.
 
 `LockUpgrades` irreversibly closes the authority-rotation, registry-upgrade,
 GlobalState-logic-rotation and list-migration paths, and admin changes to the supply cap, for
@@ -515,11 +536,11 @@ runbook](security/security-fixes.md#the-decommissioning-runbook-in-order).
 ### Migrating the lists
 
 `MigrateLists` replaces either list, or both, before `LockUpgrades`. It rewrites datum fields 3
-(power-users policy ID) and 7 (denylist policy ID) together and nothing else; readers authenticate
+(power-users policy ID) and 9 (denylist policy ID) together and nothing else; readers authenticate
 list elements by these policy IDs alone, so the switch takes effect for every later transaction. Its
 redeemer has two fields, the two new policy IDs. Beyond the guards every GlobalState action shares,
 it checks only five things: the admin's signature, upgrades not locked, both ids 28 bytes, at least
-one id different from its current value, and the output datum equal to the input with fields 3 and 7
+one id different from its current value, and the output datum equal to the input with fields 3 and 9
 replaced. It does not check the new lists' roots, addresses, contents or code, nor any relation
 between the ids: a swap of the two lists, or two equal ids, passes. The admin is trusted for this
 choice. On chain, a check cannot prove that a policy ID runs this repository's list code, so the new
@@ -558,7 +579,7 @@ writable (see the drift note below). Then, in order:
    global_state_output_index, action: MigrateLists { new_power_user_linked_list_policy_id,
    new_denylist_linked_list_policy_id } }` (action constructor index 15). An unchanged list keeps
    its current id. No reference input is needed. The continuing output is the input datum with
-   fields 3 and 7 replaced, nothing else changed or appended. Both ids must be 28 bytes, and at
+   fields 3 and 9 replaced, nothing else changed or appended. Both ids must be 28 bytes, and at
    least one must change. No security token may be minted, burned or spent in the same transaction.
 
 Then **unpause** (`PauseTransfers`, under an operator node of the list now in field 3).
