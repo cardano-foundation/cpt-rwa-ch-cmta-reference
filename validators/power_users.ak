@@ -1286,8 +1286,9 @@ test power_users_init_fails_with_a_second_token_minted() fail {
 }
 
 // Frozen core: both GlobalState read paths (the admin read and Deinit's) are
-// permanent and tolerate any tail after fields 0–4. A rotation is append-only,
-// so such a tail only arises from a successor logic's own later actions.
+// permanent and tolerate any tail after fields 0–4. A rotation's outgoing side
+// keeps fields 0–6, so such a tail only arises from a successor logic's own
+// later actions.
 test power_users_insert_accepts_a_global_state_with_a_reshaped_tail() {
   t_run_pu_add(
     t_key_28,

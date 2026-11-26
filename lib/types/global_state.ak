@@ -43,30 +43,43 @@ pub type GlobalStateLocation {
 /// INVARIANT: field ORDER is load-bearing. Every getter and setter below
 /// addresses the datum positionally through the shared `idx_*` constants, and
 /// `global_state_logic` rewrites exactly one field by index on every branch
-/// (the outgoing side of `RotateGlobalStateScript` rewrites field 0 and may
-/// append; `MigrateLists` rewrites fields 3 and 7 together). Reordering,
+/// (the outgoing side of `RotateGlobalStateScript` rewrites field 0 and keeps
+/// fields 0–6; `MigrateLists` rewrites fields 3 and 9 together). Reordering,
 /// inserting or removing a field silently reads or writes the wrong one — the
 /// tripwire test `gs_getters_read_correct_fields` exists to turn that into a
 /// build failure.
 ///
-/// CORE. Fields 0–4 are the `GlobalStateCore`: what the permanent scripts,
-/// which can never be redeployed (the GlobalState proxy, the minting proxy,
-/// the power-users and denylist lists), read after genesis. Their position and
+/// The datum has three zones.
+///
+/// CORE (0–4). The `GlobalStateCore`: what the permanent scripts, which can
+/// never be redeployed (the GlobalState proxy, the minting proxy, the
+/// power-users and denylist lists), read after genesis. Their position and
 /// type are fixed forever.
 ///
-/// APPEND-ONLY. Every field, in the core or after it, keeps its position, its
-/// type and, across a rotation, its value; a new version may only append. A
-/// field that falls out of use is set to its type's empty value by a later
-/// logic, never dropped or retyped. The replaceable readers (minting
-/// authority, transfer and third-party logic) decode these v1 fields and
-/// ignore anything appended after them (`decode_global_state`).
+/// PINNED (5–6). Kept, with the core, by the outgoing side of every rotation
+/// (`GlobalStatePinned`). `network_id` is the only field after the core with
+/// no setter, and it is bound into every KYC proof against cross-network
+/// replay, so a rotation free to rewrite it would add a power over it that no
+/// action grants. `upgrades_locked` is read by position by two scripts, the
+/// GlobalState logic and the minting authority's `UpgradeRegistryNode`, so a
+/// successor that moved it could leave the authority reading False after
+/// `LockUpgrades`.
 ///
-/// THE LIMIT. The outgoing logic enforces this in the rotation transaction
-/// only: the outgoing side of `RotateGlobalStateScript` requires the output's
-/// first N fields, N the input's field count, to equal the input's except
-/// field 0. After that, the installed logic's own code governs, so each
-/// version must carry the rule forward in its own rotation. It is absolute
-/// only after `LockUpgrades`.
+/// FREE (7–14). Admin-owned configuration. A rotation may edit, drop or
+/// extend these fields; the incoming logic vets what it is handed (this
+/// version's incoming side accepts only the datum with field 0 rewritten).
+/// The replaceable readers (minting authority, transfer and third-party
+/// logic) decode all 15 fields strictly and ignore anything after them
+/// (`decode_global_state`), so a successor that retypes, reorders or drops a
+/// field from 7 onward needs those readers rotated first, in a coordinated
+/// redeploy.
+///
+/// THE LIMIT. The outgoing logic enforces the pinned zone in the rotation
+/// transaction only: the outgoing side of `RotateGlobalStateScript` requires
+/// the output's first 7 fields to equal the input's except field 0. After
+/// that, the installed logic's own code governs, so a successor must carry
+/// fields 0–6 forward in its own rotation. It is absolute only after
+/// `LockUpgrades`.
 pub type GlobalStateDatum {
   // ── CORE (0–4) — read by the permanent scripts; see `GlobalStateCore` ──────
   // Credential hash of the GlobalState LOGIC script (a withdraw validator,
@@ -136,43 +149,20 @@ pub type GlobalStateDatum {
   // notes' residuals table). After granting or rotating any role, assert that
   // an operation exercising it without that operator's signature is REJECTED.
   minting_script_credential_hash: ByteArray,
-  // ── AFTER THE CORE (5–14) — append-only like the core; see above ───────────
-  //If true, no transfer can be executed
-  transfers_paused: Bool,
-  //Remaining supply HEADROOM, not total supply. The minting authority's
-  //`MintBurn` debits it on every mint and credits it on every burn, in the
-  //same transaction; `MintSecurity` is the GlobalState action that permits
-  //that one write. The admin may also set it to an absolute value via
-  //`SetMintableAmount` until `upgrades_locked`. Field 6, outside the core: no
-  //permanent script reads it. Like every field it keeps its position and its
-  //Int type, and the outgoing side of a `RotateGlobalStateScript` keeps its
-  //value, so a rotation can never rewrite the remaining headroom.
-  mintable_amount: Int,
-  //Denylist linked list minting policy (presence = frozen: fully, or partially
-  //when the entry carries `frozen_amount: Some(f)`)
-  denylist_linked_list_policy_id: ByteArray,
-  //Regulation (eg. BaFin) compliancy info, not directly used in the contracts
-  security_info: Data,
-  //Trusted Entity List — sorted ascending by vkey. Key = 32-byte Ed25519 vkey
-  //used to verify KYC proofs. Value = free-form metadata (operator-defined).
-  trusted_entity_vkeys: Pairs<ByteArray, TrustedEntityMetadata>,
-  /// Root hash of the MPF membership tree (32 bytes); empty = no members yet
-  member_root_hash: ByteArray,
-  // Whether KYC is required for sending transfers.
-  requires_sender_kyc: Bool,
-  // Whether KYC is required for receiving transfers.
-  requires_receiver_kyc: Bool,
-  // Network this deployment targets
+  // ── PINNED (5–6) — kept by every rotation; see above ───────────────────────
+  // Network this deployment targets. Field 5, pinned.
   // Bound into every KYC proof payload to prevent cross-network
-  // replay. Set once at genesis and IMMUTABLE under this logic: every branch
-  // carries it forward unchanged, so no v1 action can alter it, and the
-  // outgoing side of `RotateGlobalStateScript` keeps it too. A replacement
-  // logic's own actions are its own (see THE LIMIT above).
+  // replay. Set once at genesis and IMMUTABLE under this logic: no action has
+  // a setter for it, every branch carries it forward unchanged, and the
+  // outgoing side of `RotateGlobalStateScript` keeps it with the rest of the
+  // pinned zone, so a rotation cannot change it either. A replacement logic's
+  // own actions are its own (see THE LIMIT above).
   network_id: Int,
-  // ONE-WAY upgrade lock. While False (the genesis value) all five paths
-  // below are open; once set True by `LockUpgrades` it can never be cleared — no
-  // branch writes it back, and every branch reproduces the datum wholesale,
-  // so there is no path that unsets it. Setting it permanently freezes:
+  // Field 6, pinned. ONE-WAY upgrade lock. While False (the genesis value) all
+  // five paths below are open; once set True by `LockUpgrades` it can never be
+  // cleared — no branch writes it back, and every branch reproduces the datum
+  // wholesale, so there is no path that unsets it. Setting it permanently
+  // freezes:
   //
   //   * `RotateMintingScript` — the minting authority can no longer be
   //     swapped, so the mint/burn rules in force become final;
@@ -194,7 +184,39 @@ pub type GlobalStateDatum {
   // ability to patch a buggy or compromised minting authority as well. After
   // this is set, the only remaining lever over the token is
   // `DeactivateContract`. Lock only when the deployment is considered final.
+  //
+  // Pinned because two scripts read it by position: the GlobalState logic and
+  // the minting authority's `UpgradeRegistryNode`, which reads it through the
+  // pinned decode (`resolve_global_state_pinned`). A successor's lock must
+  // write this field and its rotation keep it, or the authority would keep
+  // reading False.
   upgrades_locked: Bool,
+  // ── FREE (7–14) — the incoming logic's to vet across a rotation; see above ─
+  //If true, no transfer can be executed
+  transfers_paused: Bool,
+  //Remaining supply HEADROOM, not total supply. The minting authority's
+  //`MintBurn` debits it on every mint and credits it on every burn, in the
+  //same transaction; `MintSecurity` is the GlobalState action that permits
+  //that one write. The admin may also set it to an absolute value via
+  //`SetMintableAmount` until `upgrades_locked`. Field 8, free: no permanent
+  //script reads it. Before the lock, a rotation the incoming logic accepts is
+  //a second path that can amend it; this version's incoming side refuses
+  //that, accepting only the datum with field 0 rewritten.
+  mintable_amount: Int,
+  //Denylist linked list minting policy (presence = frozen: fully, or partially
+  //when the entry carries `frozen_amount: Some(f)`)
+  denylist_linked_list_policy_id: ByteArray,
+  //Regulation (eg. BaFin) compliancy info, not directly used in the contracts
+  security_info: Data,
+  //Trusted Entity List — sorted ascending by vkey. Key = 32-byte Ed25519 vkey
+  //used to verify KYC proofs. Value = free-form metadata (operator-defined).
+  trusted_entity_vkeys: Pairs<ByteArray, TrustedEntityMetadata>,
+  /// Root hash of the MPF membership tree (32 bytes); empty = no members yet
+  member_root_hash: ByteArray,
+  // Whether KYC is required for sending transfers.
+  requires_sender_kyc: Bool,
+  // Whether KYC is required for receiving transfers.
+  requires_receiver_kyc: Bool,
 }
 
 // ============================================================================
@@ -216,25 +238,25 @@ pub const idx_power_user_linked_list_policy_id = 3
 
 pub const idx_minting_script_credential_hash = 4
 
-pub const idx_transfers_paused = 5
+pub const idx_network_id = 5
 
-pub const idx_mintable_amount = 6
+pub const idx_upgrades_locked = 6
 
-pub const idx_denylist_linked_list_policy_id = 7
+pub const idx_transfers_paused = 7
 
-pub const idx_security_info = 8
+pub const idx_mintable_amount = 8
 
-pub const idx_trusted_entity_vkeys = 9
+pub const idx_denylist_linked_list_policy_id = 9
 
-pub const idx_member_root_hash = 10
+pub const idx_security_info = 10
 
-pub const idx_requires_sender_kyc = 11
+pub const idx_trusted_entity_vkeys = 11
 
-pub const idx_requires_receiver_kyc = 12
+pub const idx_member_root_hash = 12
 
-pub const idx_network_id = 13
+pub const idx_requires_sender_kyc = 13
 
-pub const idx_upgrades_locked = 14
+pub const idx_requires_receiver_kyc = 14
 
 // Getters take the already-unconstr'd field list (`builtin.unconstr_fields`),
 // hiding the index + builtin unwrap behind a typed name. Reading several fields?
@@ -446,7 +468,7 @@ pub fn set_minting_script_credential_hash(
 }
 
 // The one setter that replaces two fields: `MigrateLists` switches both list
-// policy ids (fields 3 and 7) in one write.
+// policy ids (fields 3 and 9) in one write.
 pub fn set_list_policy_ids(
   fields: List<Data>,
   power_user_linked_list_policy_id: ByteArray,
@@ -524,13 +546,14 @@ pub const gs_field_count = 15
 ///
 /// The v1 reader, used by this version's replaceable scripts (the GlobalState
 /// logic, minting authority, transfer and third-party logic). The permanent
-/// scripts use `decode_global_state_core` instead.
+/// scripts use `decode_global_state_core` instead, and a reader that needs
+/// only fields 0–6 uses `decode_global_state_pinned`.
 ///
-/// Why lenient: the datum is append-only, so a later GlobalState logic may
-/// append fields after the v1 ones, and a plain
-/// `expect gs: GlobalStateDatum = raw` rejects ANY extra field (measured). A
-/// logic that broke the append-only rule would need these readers rotated
-/// first; see `GlobalStateDatum`.
+/// Why lenient: a later GlobalState logic may extend the datum after field
+/// 14, and a plain `expect gs: GlobalStateDatum = raw` rejects ANY extra field
+/// (measured). Fields 7–14 are still decoded strictly, so a logic that
+/// retypes, reorders or drops one of them needs these readers rotated first;
+/// see `GlobalStateDatum`.
 ///
 /// Nothing is lost by ignoring the tail: the datum is authenticated by the
 /// NFT and only ever written by genesis (strictly sanitised) and by GlobalState
@@ -547,9 +570,9 @@ pub fn decode_global_state(raw: Data) -> GlobalStateDatum {
 /// The core of every GlobalState datum: fields 0–4, what the permanent scripts
 /// read after genesis. The GlobalState proxy reads field 0, the minting proxy
 /// 1 and 4, the power-users list 1 and 2, the denylist list 1, 2 and 3. Their
-/// position and type are fixed forever. Every field after them is append-only
-/// too (see `GlobalStateDatum`), but only these are read by code that can
-/// never be redeployed.
+/// position and type are fixed forever. Fields 5–6 are pinned across a
+/// rotation too (see `GlobalStateDatum`), but only these five are read by
+/// code that can never be redeployed.
 pub type GlobalStateCore {
   global_state_script_credential_hash: ByteArray,
   deactivated: Bool,
@@ -603,6 +626,74 @@ pub fn gs_core_from_ref_input(
   )
 }
 
+/// The pinned zone of every GlobalState datum: the core (fields 0–4) and
+/// fields 5–6, `network_id` and `upgrades_locked`. The outgoing side of every
+/// rotation keeps these seven (see `GlobalStateDatum`), so a reader that needs
+/// no free field (7–14) decodes only them and keeps working whatever a later
+/// logic writes after them.
+pub type GlobalStatePinned {
+  global_state_script_credential_hash: ByteArray,
+  deactivated: Bool,
+  admin_credential_hash: ByteArray,
+  power_user_linked_list_policy_id: ByteArray,
+  minting_script_credential_hash: ByteArray,
+  network_id: Int,
+  upgrades_locked: Bool,
+}
+
+/// Number of fields in `GlobalStatePinned`.
+pub const gs_pinned_field_count = 7
+
+/// Decode only the pinned zone of a GlobalState datum, IGNORING every field
+/// after it — whatever its number, order or types. Strict where it reads, as
+/// `decode_global_state_core`: the constructor must be 0, all seven pinned
+/// fields must exist, and each must have its type.
+pub fn decode_global_state_pinned(raw: Data) -> GlobalStatePinned {
+  let constr = builtin.un_constr_data(raw)
+  expect builtin.fst_pair(constr) == 0
+  let pinned = list.take(builtin.snd_pair(constr), gs_pinned_field_count)
+  expect gs: GlobalStatePinned = builtin.constr_data(0, pinned)
+  gs
+}
+
+/// `gs_datum_from_output` for the pinned zone: authenticates the UTxO by the
+/// GlobalState NFT and decodes only fields 0–6.
+fn gs_pinned_from_output(
+  gs_output: Output,
+  global_state_policy_id: ByteArray,
+) -> GlobalStatePinned {
+  expect
+    value.quantity_of(
+      assets.to_value(gs_output.value),
+      global_state_policy_id,
+      constants.global_state_asset_name,
+    ) == 1
+  expect InlineDatum(gs_raw) = gs_output.datum
+  decode_global_state_pinned(gs_raw)
+}
+
+/// `resolve_global_state` for the pinned zone: resolves GlobalState from
+/// wherever the caller says it is, authenticates it via the GS NFT, and
+/// decodes only fields 0–6. For a replaceable reader that needs no free
+/// field, so a later logic may reshape fields 7 onward without it.
+///
+/// Fails (UPLC error) if: index out of range, NFT missing, datum non-inline,
+/// or the pinned zone's shape invalid.
+pub fn resolve_global_state_pinned(
+  inputs: List<Input>,
+  reference_inputs: List<Input>,
+  location: GlobalStateLocation,
+  global_state_policy_id: ByteArray,
+) -> GlobalStatePinned {
+  let gs_output = when location is {
+    GlobalStateSpent { global_state_input_index } ->
+      utils.safe_list_at(inputs, global_state_input_index).output
+    GlobalStateReferenced { global_state_ref_input_index } ->
+      utils.safe_list_at(reference_inputs, global_state_ref_input_index).output
+  }
+  gs_pinned_from_output(gs_output, global_state_policy_id)
+}
+
 /// Read the admin credential from an authenticated GlobalState reference
 /// input, rejecting (trapping) if the protocol is `deactivated`.
 ///
@@ -631,7 +722,7 @@ pub fn active_admin_from_ref_input(
 /// compile-time owner parameter is gone. Rotation happens via `RotateAdmin`
 /// with dual-signature (old + new admin).
 pub type GlobalStateSpendAction {
-  /// Permits the one write a security-token mint or burn makes: field 6,
+  /// Permits the one write a security-token mint or burn makes: field 8,
   /// `mintable_amount`, and nothing else, in a transaction that mints or
   /// burns the security token under the issuance policy. It does not count:
   /// the amount written is checked by the minting authority's debit.
@@ -729,9 +820,10 @@ pub type GlobalStateSpendAction {
   ///
   /// Runs on BOTH logics in one transaction. The current one (the input's
   /// field 0) checks the admin signature, the one-way lock, credential
-  /// distinctness, that the output keeps every input field unchanged except
-  /// field 0 (fields after them may be appended), and that the new logic runs
-  /// with this same redeemer. The new one (the output's field 0) runs because the current
+  /// distinctness, that the output keeps the input's fields 0–6 unchanged
+  /// except field 0, and that the new logic runs with this same redeemer.
+  /// Fields 7 onward are the new logic's to accept, whether edited, dropped
+  /// or extended. The new one (the output's field 0) runs because the current
   /// logic demands it, and checks the datum it is handed is one it can govern.
   /// That run rules out a hash whose script nobody can produce, an
   /// unregistered stake credential, and a script that cannot decode a
@@ -746,7 +838,7 @@ pub type GlobalStateSpendAction {
   /// constructor index is the redeemer encoding.
   RotateGlobalStateScript { new_global_state_script_hash: ByteArray }
   /// Points the token at new lists: rewrites field 3
-  /// (`power_user_linked_list_policy_id`) and field 7
+  /// (`power_user_linked_list_policy_id`) and field 9
   /// (`denylist_linked_list_policy_id`), and nothing else. Readers authenticate
   /// list elements by these policy ids alone, so this is the only way to
   /// replace a list with a bug.
@@ -968,7 +1060,7 @@ test gs_setters_round_trip() {
   }
 }
 
-// ── decode_global_state: the v1 reader, lenient on appended fields ───────────
+// ── decode_global_state: the v1 reader, lenient after field 14 ───────────────
 
 fn layout_with_tail(tail: List<Data>) -> Data {
   let raw: Data = test_layout_datum()
@@ -980,9 +1072,9 @@ test decode_global_state_reads_the_exact_layout() {
   decode_global_state(raw) == test_layout_datum()
 }
 
-// A future version's appended fields are ignored, and the 15 known ones read
-// exactly as before — what keeps the v1 replaceable readers working when a
-// later logic only appends.
+// A future version's fields after field 14 are ignored, and the 15 known ones
+// read exactly as before — what keeps the v1 replaceable readers working when
+// a later logic only extends the datum.
 test decode_global_state_ignores_trailing_fields() {
   decode_global_state(
     layout_with_tail([builtin.i_data(1), builtin.b_data(#"ff")]),
@@ -1108,6 +1200,95 @@ test decode_global_state_core_rejects_a_retyped_admin() fail {
 test decode_global_state_core_rejects_a_retyped_minting_authority() fail {
   let x = core_with_field(idx_minting_script_credential_hash, builtin.i_data(1))
   decode_global_state_core(x) == decode_global_state_core(x)
+}
+
+// ── decode_global_state_pinned: fields 0–6, whatever follows them ────────────
+
+fn test_layout_pinned() -> GlobalStatePinned {
+  let d = test_layout_datum()
+  GlobalStatePinned {
+    global_state_script_credential_hash: d.global_state_script_credential_hash,
+    deactivated: d.deactivated,
+    admin_credential_hash: d.admin_credential_hash,
+    power_user_linked_list_policy_id: d.power_user_linked_list_policy_id,
+    minting_script_credential_hash: d.minting_script_credential_hash,
+    network_id: d.network_id,
+    upgrades_locked: d.upgrades_locked,
+  }
+}
+
+fn pinned_with_tail(tail: List<Data>) -> Data {
+  let raw: Data = test_layout_datum()
+  builtin.constr_data(
+    0,
+    list.concat(
+      list.take(builtin.unconstr_fields(raw), gs_pinned_field_count),
+      tail,
+    ),
+  )
+}
+
+// The pinned zone is the front of the v1 layout: positions match the record.
+test decode_global_state_pinned_reads_the_pinned_zone_of_a_v1_datum() {
+  let raw: Data = test_layout_datum()
+  decode_global_state_pinned(raw) == test_layout_pinned()
+}
+
+// A free tail of another length and other types: the pinned zone is read
+// whatever follows it.
+test decode_global_state_pinned_ignores_a_reshaped_free_tail() {
+  decode_global_state_pinned(
+    pinned_with_tail(
+      [
+        builtin.b_data(#"aa"),
+        builtin.list_data([]),
+        builtin.i_data(-1),
+        builtin.constr_data(3, []),
+        builtin.map_data([]),
+      ],
+    ),
+  ) == test_layout_pinned()
+}
+
+// The body is True whenever the decoder returns, so only a trap passes.
+test decode_global_state_pinned_rejects_a_six_field_datum() fail {
+  let raw: Data = test_layout_datum()
+  let x = builtin.constr_data(
+    0,
+    list.take(builtin.unconstr_fields(raw), gs_pinned_field_count - 1),
+  )
+  decode_global_state_pinned(x) == decode_global_state_pinned(x)
+}
+
+// `upgrades_locked` must be a real Bool: an Int traps rather than reading as
+// "not locked".
+test decode_global_state_pinned_rejects_upgrades_locked_as_an_int() fail {
+  let x = core_with_field(idx_upgrades_locked, builtin.i_data(1))
+  decode_global_state_pinned(x) == decode_global_state_pinned(x)
+}
+
+// The three zones, by position: core 0–4, pinned 5–6, free 7–14.
+test gs_layout_is_core_then_pinned_then_free() {
+  and {
+    idx_global_state_script_credential_hash == 0,
+    idx_deactivated == 1,
+    idx_admin_credential_hash == 2,
+    idx_power_user_linked_list_policy_id == 3,
+    idx_minting_script_credential_hash == 4,
+    idx_network_id == 5,
+    idx_upgrades_locked == 6,
+    idx_transfers_paused == 7,
+    idx_mintable_amount == 8,
+    idx_denylist_linked_list_policy_id == 9,
+    idx_security_info == 10,
+    idx_trusted_entity_vkeys == 11,
+    idx_member_root_hash == 12,
+    idx_requires_sender_kyc == 13,
+    idx_requires_receiver_kyc == 14,
+    gs_core_field_count == 5,
+    gs_pinned_field_count == 7,
+    gs_field_count == 15,
+  }
 }
 
 // The core resolver is the authentication choke point of the permanent

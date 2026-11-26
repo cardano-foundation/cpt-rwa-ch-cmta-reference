@@ -23,8 +23,8 @@ use types/global_state.{
   RotateGlobalStateScript, RotateMintingScript, SetMintableAmount,
   SetRequiresReceiverKyc, SetRequiresSenderKyc, UpdateMemberRootHash,
   UpdateTrustedEntity, decode_global_state, decode_global_state_core,
-  get_mintable_amount, set_admin_credential_hash, set_deactivated,
-  set_global_state_script_credential_hash, set_list_policy_ids,
+  get_mintable_amount, gs_pinned_field_count, set_admin_credential_hash,
+  set_deactivated, set_global_state_script_credential_hash, set_list_policy_ids,
   set_member_root_hash, set_mintable_amount, set_minting_script_credential_hash,
   set_requires_receiver_kyc, set_requires_sender_kyc, set_security_info,
   set_transfers_paused, set_trusted_entity_vkeys, set_upgrades_locked,
@@ -43,7 +43,7 @@ use utils.{must_be_signed_by_credential, must_run_script_withdrawal}
 //
 // INVARIANT (security-token guard and supply cap): every action except
 // MintSecurity rejects security-token mints, burns and movements, also checked
-// once before the dispatch. MintSecurity may write only field 6
+// once before the dispatch. MintSecurity may write only field 8
 // (`mintable_amount`, which must stay an Int), and only in a transaction that
 // mints or burns the security token under the issuance policy. It does not
 // count, bound or compute the amount: HOW MUCH the field moves is the
@@ -60,9 +60,12 @@ use utils.{must_be_signed_by_credential, must_run_script_withdrawal}
 // A write of the counter outside a mint or burn is a cap amendment:
 // `SetMintableAmount`, admin-only, closed by `LockUpgrades`, and — like every
 // branch except MintSecurity — unable to share a transaction with any
-// security-token mint, burn or movement. After `LockUpgrades` the cap is final
-// only because the GlobalState logic installed at lock time can no longer be
-// rotated: post-lock finality rests on that logic.
+// security-token mint, burn or movement. Before `LockUpgrades`, a rotation
+// whose incoming logic accepts a changed field 8 is a second cap-amendment
+// path, admin-signed and closed by the same lock; this version's incoming
+// side refuses one. After `LockUpgrades` the cap is final only because the
+// GlobalState logic installed at lock time can no longer be rotated:
+// post-lock finality rests on that logic.
 //
 // ADMIN: admin credential hash now lives in the input datum (field
 // `admin_credential_hash`). No compile-time owner parameter. Rotation via the
@@ -79,30 +82,36 @@ use utils.{must_be_signed_by_credential, must_run_script_withdrawal}
 //      would turn a successor that breaks this rule into a brick.
 //   2. `deactivated` is terminal (no action once set) and `upgrades_locked`
 //      is one-way and closes rotation, minting-script rotation,
-//      `SetMintableAmount` and `MigrateLists`.
+//      `SetMintableAmount` and `MigrateLists`. A successor's `LockUpgrades`
+//      must write field 6 and its rotation keep fields 0–6: the minting
+//      authority reads the lock at position 6 through
+//      `resolve_global_state_pinned`, so a lock written anywhere else would
+//      leave registry-node upgrades open.
 //   3. Every action except MintSecurity rejects security-token mints, burns
-//      and movements. MintSecurity writes only field 6, and only in a
+//      and movements. MintSecurity writes only field 8, and only in a
 //      transaction that mints or burns the security token; the amount is the
 //      minting authority's debit. A counter write outside a mint is a cap
 //      amendment (`SetMintableAmount`: admin-only, closed by `LockUpgrades`,
 //      never beside a security-token mint, burn or movement).
-//   4. The datum is append-only, constructor 0, inline. The core (fields 0–4,
-//      `GlobalStateCore`) is what the proxy, the minting proxy and the
+//   4. The datum is constructor 0, inline, in three zones. The core (fields
+//      0–4, `GlobalStateCore`) is what the proxy, the minting proxy and the
 //      power-users and denylist lists read; they can never be redeployed, so
-//      its position and type are fixed forever. Every field keeps its
-//      position, its type and, across a rotation, its value; a new version
-//      may only append, and sets a field that falls out of use to its type's
-//      empty value. The outgoing side of a rotation enforces this in that
-//      transaction only: the output's first N fields (N = the input's field
-//      count) equal the input's except field 0, so only field 0 is the
-//      rotation's to change. After that, the installed logic governs, so a
-//      successor must carry this check into its own rotation; it is absolute
-//      only after `LockUpgrades`.
+//      its position and type are fixed forever. The pinned zone (fields 5–6,
+//      `network_id` and `upgrades_locked`) keeps its position, type and value
+//      across a rotation with the core. The free zone (fields 7–14) is
+//      admin-owned configuration that a rotation may edit, drop or extend,
+//      vetted by the incoming logic. The outgoing side of a rotation enforces
+//      the first two zones in that transaction only: the output's first 7
+//      fields equal the input's except field 0. After that, the installed
+//      logic governs, so a successor must carry this check into its own
+//      rotation; it is absolute only after `LockUpgrades`.
 //   5. The logic's own hash is never accepted as the admin, the minting
 //      authority or an operator: every GlobalState transaction carries this
 //      withdrawal, and `must_be_signed_by_credential` accepts a withdrawal as
 //      a signature. Admin and minting authority are kept distinct from field 0
-//      when written; an operator credential is refused where the role is USED
+//      when written, and an input naming this logic as either is refused on
+//      every action but genesis, the incoming side of a rotation included;
+//      an operator credential is refused where the role is USED
 //      (PauseTransfers here, mint/burn in the minting authority, seizure in
 //      the third-party transfer logic, sanctions in the denylist), so a later rotation cannot reopen it.
 //      The admin and the minting authority are kept apart too (genesis,
@@ -119,21 +128,25 @@ use utils.{must_be_signed_by_credential, must_run_script_withdrawal}
 //      successor sees: the NFT is minted exactly once.)
 //   8. `PauseTransfers` must flip `transfers_paused` (F11): a no-op write
 //      only churns the UTxO reference and stales the admin's transactions.
+//      A rotation the incoming logic accepts may also change field 7; this
+//      version's incoming side refuses that.
 //   9. Every write keeps the datum within an aggregate size cap or no larger
 //      than before (F09), appended fields included.
 //  10. As the incoming side of a rotation it accepts the outgoing logic's
 //      redeemer unchanged — `GlobalStateSpendRedeemer` with
 //      `RotateGlobalStateScript` at constructor 14 — since the outgoing side
 //      requires both withdrawals to carry the same one.
-//  11. Field 3 (`power_user_linked_list_policy_id`) and field 7
-//      (`denylist_linked_list_policy_id`) change only through `MigrateLists`:
-//      admin-signed, closed by `LockUpgrades`, and only to 28-byte ids, which
-//      the admin is trusted with and which are verified off-chain — invariant
-//      4 pins their values across a rotation. They are the sole anchors for
-//      which list's nodes are power users and which are sanctions: the minting
-//      authority, the denylist, the third-party transfer logic and
+//  11. Field 3 (`power_user_linked_list_policy_id`) changes only through
+//      `MigrateLists`, and field 9 (`denylist_linked_list_policy_id`) through
+//      `MigrateLists` or, before `LockUpgrades`, a rotation the incoming logic
+//      accepts (this version's incoming side refuses one). `MigrateLists` is
+//      admin-signed, closed by `LockUpgrades`, and writes only 28-byte ids,
+//      which the admin is trusted with and which are verified off-chain;
+//      invariant 4 pins field 3 across a rotation. They are the sole anchors
+//      for which list's nodes are power users and which are sanctions: the
+//      minting authority, the denylist, the third-party transfer logic and
 //      PauseTransfers here all authenticate operators under field 3, and the
-//      readers authenticate denylist entries under field 7, with no
+//      readers authenticate denylist entries under field 9, with no
 //      compile-time copy to check against.
 
 validator global_state_logic(
@@ -208,6 +221,11 @@ validator global_state_logic(
         },
       )
       expect InlineDatum(input_datum_data) = own_input.output.datum
+      // The strict decode of the input: forced by every branch (the terminal
+      // guard below reads `deactivated` first), so an input this version
+      // cannot read traps here. It is also the incoming side's decodability
+      // guarantee: what passes the incoming equality is this decoded input
+      // with only field 0 rewritten, so it always decodes.
       let input_datum = decode_global_state(input_datum_data)
 
       // TERMINAL GUARD (irreversibility): once `deactivated` is set, the
@@ -230,6 +248,9 @@ validator global_state_logic(
       // `must_be_signed_by_credential` accepts a withdrawal as a signature: an
       // admin equal to this hash would let anyone pass every admin check.
       expect input_datum.admin_credential_hash != own_hash
+      // Nor the minting authority: the minting proxy accepts this withdrawal
+      // as the authority's run, so MintSecurity alone would then satisfy it.
+      expect input_datum.minting_script_credential_hash != own_hash
 
       let global_state_output = utils.safe_list_at(
         self.outputs,
@@ -347,13 +368,13 @@ validator global_state_logic(
             // INPUT's field 0, never from the redeemer: the redeemer is the
             // caller's to choose.
             if input_datum.global_state_script_credential_hash == own_hash {
-              // OUTGOING — the current logic hands over. The datum is
-              // append-only: the output's first N fields, N the input's field
-              // count, are the input's with only field 0 rewritten to the new
-              // logic, so no field is dropped, reordered, retyped or changed.
-              // Fields after those N are the new logic's to append. This holds
-              // in this transaction only; the new logic must carry the rule
-              // into its own rotation.
+              // OUTGOING — the current logic hands over. The output's first 7
+              // fields, the core and the pinned zone, are the input's with only
+              // field 0 rewritten to the new logic, so none of them is dropped,
+              // reordered, retyped or changed. Fields 7 onward, the free zone,
+              // are the new logic's to accept, whether edited, dropped or
+              // extended. This holds in this transaction only; the new logic
+              // must carry the rule into its own rotation.
               let output_constr = builtin.un_constr_data(
                 global_state_output_datum,
               )
@@ -374,20 +395,20 @@ validator global_state_logic(
                 // alone would then satisfy the minting proxy) or as the admin.
                 new_global_state_script_hash != input_datum.minting_script_credential_hash,
                 new_global_state_script_hash != input_datum.admin_credential_hash,
-                // Every other field keeps its own rules: `deactivated` and the
-                // admin, the two list policy ids moved only through
-                // `MigrateLists`, the minting authority with its own rotation,
-                // the supply headroom moved only through `SetMintableAmount`
-                // and mint/burn, and the rest through their own actions —
-                // never through a rotation.
+                // The core and the pinned zone keep their own rules:
+                // `deactivated` and the admin, the power-users list moved only
+                // through `MigrateLists`, the minting authority with its own
+                // rotation, `network_id` with no setter at all and the upgrade
+                // lock with `LockUpgrades`. The free zone is the incoming
+                // logic's to vet.
                 (builtin.fst_pair(output_constr) == 0)?,
                 builtin.equals_data(
                   builtin.constr_data(
                     0,
-                    list.take(output_fields, list.length(input_fields)),
+                    list.take(output_fields, gs_pinned_field_count),
                   ),
                   set_global_state_script_credential_hash(
-                    input_fields,
+                    list.take(input_fields, gs_pinned_field_count),
                     new_global_state_script_hash,
                   ),
                 )?,
@@ -400,19 +421,26 @@ validator global_state_logic(
                 // passes in any transaction that moves no security token. This
                 // still does not prove the script is a correct GlobalState logic
                 // (one that ignores its redeemer passes): re-derive its hash from
-                // source and every parameter before signing. A field appended
-                // after the input's is the new logic's to accept or refuse.
+                // source and every parameter before signing. Any change to
+                // fields 7 onward is the new logic's to accept or refuse.
                 pairs.get_first(
                   self.redeemers,
                   Withdraw(Script(new_global_state_script_hash)),
                 ) == Some(own_redeemer),
               }
             } else {
-              // INCOMING — this logic is being installed. It must be the one named
-              // (a bystander logic never acts) and, being this version, it accepts
-              // exactly the datum it is handed with only field 0 rewritten to
-              // itself: state changes go through its own reviewed actions
-              // afterwards. A later version replaces this check with its own.
+              // INCOMING — this logic is being installed. It must be the one
+              // named (a bystander logic never acts) and, being this version,
+              // it accepts exactly the datum it is handed with only field 0
+              // rewritten to itself: state changes go through its own reviewed
+              // actions afterwards. A later version replaces this check with
+              // its own.
+              //
+              // The outgoing side pins only fields 0–6, so this strict
+              // equality is now the only thing that keeps fields 7 onward on a
+              // rotation between two builds of this version. No output decode
+              // is needed: the input was decoded strictly above, and the
+              // output equals it with field 0 rewritten, so it decodes too.
               and {
                 new_global_state_script_hash == own_hash,
                 builtin.equals_data(
@@ -430,7 +458,7 @@ validator global_state_logic(
             when redeemer.action is {
               MintSecurity -> {
                 // Why this is enough: see the header. The security token is
-                // minted or burned, and only field 6 changes, to an Int; HOW
+                // minted or burned, and only field 8 changes, to an Int; HOW
                 // MUCH is the minting authority's debit, not counted here.
                 let security_delta = value.quantity_of(
                   mint,
@@ -794,7 +822,7 @@ validator global_state_logic(
                   (bytearray.length(new_power_user_linked_list_policy_id) == 28)?,
                   (bytearray.length(new_denylist_linked_list_policy_id) == 28)?,
                   switches_a_list?,
-                  // Fields 3 and 7 replaced, nothing else changed or appended.
+                  // Fields 3 and 9 replaced, nothing else changed or appended.
                   builtin.equals_data(
                     expected_output_datum,
                     global_state_output_datum,

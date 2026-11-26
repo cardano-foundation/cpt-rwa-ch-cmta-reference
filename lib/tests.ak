@@ -305,7 +305,7 @@ pub fn with_trailing_gs_fields(
 /// in every input and reference input carrying the NFT, with a tail of a
 /// DIFFERENT shape: five fields of other types, so the datum has 10 fields and
 /// fields 5–9 no longer decode as the v1 layout. A rotation of this version
-/// refuses to produce it (the datum is append-only), but the permanent readers
+/// refuses to produce it: fields 5–6 are pinned. But the permanent readers
 /// (minting proxy, power-users, denylist) read only the core and must keep
 /// accepting it whatever a later logic writes.
 pub fn with_reshaped_gs_tail(

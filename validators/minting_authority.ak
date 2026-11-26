@@ -20,7 +20,7 @@ use types/cip68.{Cip68Datum} as types_cip68
 use types/denylist.{Denylist}
 use types/global_state.{
   GlobalStateDatum, GlobalStateReferenced, GlobalStateSpent, decode_global_state,
-  resolve_global_state,
+  resolve_global_state_pinned,
 }
 use types/kyc_proof.{Cip30Attestation, Cip30AttestationProof}
 use types/minting_authority.{
@@ -63,7 +63,7 @@ use utils.{must_be_signed_by_credential}
 ///      every one: `MintBurn` spends GlobalState (its bare
 ///      `global_state_input_index`), and GlobalState's continuing output
 ///      (`global_state_output_index`) keeps its address and non-ADA value and
-///      carries the input datum with field 6 (`mintable_amount`) alone
+///      carries the input datum with field 8 (`mintable_amount`) alone
 ///      rewritten to `in − minted`, never below zero; a burn credits it
 ///      (`debits_mintable_amount`). The other two cannot change supply.
 ///      `Register` mints no supply: at most the CIP-68 reference NFT,
@@ -331,8 +331,10 @@ validator minting_authority_validator(
         // Read for the deactivation flag and the admin only, and always as a
         // reference input: GlobalState exists before any registration, and no
         // supply changes here, so nothing needs the GlobalState spend
-        // validator to run.
-        let gs_datum = resolve_global_state(
+        // validator to run. Only fields 0–6, the zone every rotation keeps,
+        // are decoded, so a later logic's free fields (7 onward) never stop a
+        // registration.
+        let gs_datum = resolve_global_state_pinned(
           self.inputs,
           self.reference_inputs,
           GlobalStateReferenced { global_state_ref_input_index },
@@ -448,7 +450,10 @@ validator minting_authority_validator(
         expect out_gs_cs: ByteArray = out_gs_cs_data
         expect out_gs_cs == global_state_policy_id
 
-        let gs_datum = resolve_global_state(
+        // Fields 0–6 only, through the pinned decode: the lock is read at
+        // position 6, which every rotation keeps, and the free fields (7
+        // onward) are not decoded, so a later logic may reshape them.
+        let gs_datum = resolve_global_state_pinned(
           self.inputs,
           self.reference_inputs,
           global_state_location,
@@ -512,7 +517,7 @@ fn only_permitted_assets_minted(
 /// under `security_policy_id` is debited from GlobalState's `mintable_amount`
 /// in this same transaction: the continuing output at
 /// `global_state_output_index` keeps the spent GlobalState input's address and
-/// non-ADA value, and its inline datum is the input datum with field 6 alone
+/// non-ADA value, and its inline datum is the input datum with field 8 alone
 /// set to `in − minted`, never below zero. A burn credits.
 ///
 /// The amount is ledger truth, derived from `self.mint`, never the redeemer's.
@@ -1171,6 +1176,34 @@ fn make_gs_ref_input_locked() -> Input {
       ..base.output,
       datum: InlineDatum(GlobalStateDatum { ..gs_datum, upgrades_locked: True }),
     },
+  }
+}
+
+// `make_gs_ref_input` with every field after the pinned zone (0–6) replaced
+// by five fields of other types, as a later logic may write them. `Register`
+// and `UpgradeRegistryNode` read only the pinned zone, so both accept it.
+fn make_gs_ref_input_with_reshaped_free_tail() -> Input {
+  let base = make_gs_ref_input()
+  expect InlineDatum(raw) = base.output.datum
+  let reshaped = builtin.constr_data(
+    0,
+    list.concat(
+      list.take(
+        builtin.unconstr_fields(raw),
+        global_state.gs_pinned_field_count,
+      ),
+      [
+        builtin.b_data(#"aa"),
+        builtin.list_data([]),
+        builtin.i_data(-1),
+        builtin.constr_data(3, []),
+        builtin.map_data([]),
+      ],
+    ),
+  )
+  Input {
+    ..base,
+    output: Output { ..base.output, datum: InlineDatum(reshaped) },
   }
 }
 
@@ -2001,6 +2034,19 @@ test register_plain_name_succeeds_minting_nothing() {
   )
 }
 
+/// A registration reads only GlobalState's pinned zone (fields 0–6): a free
+/// tail a later logic reshaped does not stop it. POSITIVE CONTROL for the
+/// same transaction: `register_plain_name_succeeds_minting_nothing`.
+test register_accepts_a_global_state_with_a_reshaped_free_tail() {
+  run_withdraw(
+    register_redeemer(),
+    Transaction {
+      ..make_register_tx(zero, [], [test_admin_hash]),
+      reference_inputs: [make_gs_ref_input_with_reshaped_free_tail()],
+    },
+  )
+}
+
 test register_cip68_222_name_succeeds_minting_its_reference_nft() {
   register_named(
     test_cip68_222_name,
@@ -2712,6 +2758,19 @@ fn upgraded_node() -> Output {
     Script(test_new_transfer_logic_hash),
     VerificationKey(#""),
     test_gs_policy_id,
+  )
+}
+
+// An upgrade reads only GlobalState's pinned zone (fields 0–6), the lock at
+// field 6 included: a free tail a later logic reshaped does not stop it.
+test upgrade_accepts_a_global_state_with_a_reshaped_free_tail() {
+  run_withdraw(
+    upgrade_redeemer(),
+    make_upgrade_tx(
+      upgraded_node(),
+      make_gs_ref_input_with_reshaped_free_tail(),
+      [test_admin_hash],
+    ),
   )
 }
 

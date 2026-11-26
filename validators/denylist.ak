@@ -1036,7 +1036,7 @@ test denylist_remove_rejects_a_29_byte_key() {
   !t_run_denylist_remove(t_key_29, t_dl_remove_tx(t_key_29))
 }
 
-// GlobalState's field 7 names another 28-byte policy, as after a
+// GlobalState's field 9 names another 28-byte policy, as after a
 // `MigrateLists` away from this list, while field 3 is unchanged: the operator
 // still authenticates under it, so a retired list's min-ADA can be reclaimed.
 test denylist_remove_succeeds_on_a_list_global_state_no_longer_names() {
@@ -1068,8 +1068,8 @@ test denylist_insert_accepts_a_global_state_with_trailing_fields() {
 }
 
 // Frozen core: the sanctions path's GlobalState read is permanent and tolerates
-// any tail after fields 0–4. A rotation is append-only, so such a tail only
-// arises from a successor logic's own later actions.
+// any tail after fields 0–4. A rotation's outgoing side keeps fields 0–6, so
+// such a tail only arises from a successor logic's own later actions.
 test denylist_insert_accepts_a_global_state_with_a_reshaped_tail() {
   t_run_denylist_add(
     t_key_28,

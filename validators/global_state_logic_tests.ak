@@ -36,7 +36,9 @@ use types/global_state.{
   RotateAdmin, RotateGlobalStateScript, RotateMintingScript, SetMintableAmount,
   SetRequiresReceiverKyc, SetRequiresSenderKyc, TrustedEntityMetadata,
   UpdateMemberRootHash, UpdateTrustedEntity, gs_core_field_count,
-  idx_deactivated, idx_mintable_amount, idx_transfers_paused, set_security_info,
+  gs_pinned_field_count, idx_deactivated, idx_mintable_amount,
+  idx_requires_receiver_kyc, idx_transfers_paused,
+  set_global_state_script_credential_hash, set_security_info,
 }
 use types/minting_authority.{MintBurn}
 use types/power_users.{PowerUser}
@@ -717,7 +719,7 @@ test mint_security_accepts_a_clean_cap_decrement() {
 /// The cap must actually be decremented. Here the datum is reproduced
 /// unchanged while 100 tokens are issued, which would leave headroom for the
 /// full original cap on top of live supply. The GlobalState logic accepts it
-/// (only field 6 may change, and it is still an Int) and the minting proxy
+/// (only field 8 may change, and it is still an Int) and the minting proxy
 /// checks no amount; the minting authority's debit refuses it, so the
 /// transaction as a whole is refused.
 test a_cap_that_does_not_decrement_is_refused_by_the_minting_authority() {
@@ -763,7 +765,7 @@ test mint_security_leaves_the_amount_to_the_minting_authority() {
   )
 }
 
-/// Field 6 must stay an Int: the output's `mintable_amount` as bytes, with 100
+/// Field 8 must stay an Int: the output's `mintable_amount` as bytes, with 100
 /// minted, TRAPS when MintSecurity reads it (`get_mintable_amount`). Paired
 /// with `mint_security_leaves_the_amount_to_the_minting_authority`, the same
 /// transaction with an Int there. Trap-only: `|| True` makes a False return
@@ -2257,7 +2259,7 @@ test deactivated_input_rejects_set_mintable_amount() fail {
 // ── MigrateLists — the admin switches the list policy ids, before the lock ───
 //
 // `t_migrate_tx` builds a switch that passes: the admin signs and the output is
-// the input with fields 3 and 7 set to the redeemer's ids. It carries no
+// the input with fields 3 and 9 set to the redeemer's ids. It carries no
 // reference input: the branch needs none. Every negative is a one-change copy
 // of it and is refused by a False return.
 
@@ -2302,7 +2304,7 @@ fn t_migrated(
   }
 }
 
-/// Admin-signed; the output is the input with fields 3 and 7 switched to
+/// Admin-signed; the output is the input with fields 3 and 9 switched to
 /// `new_pu` and `new_dl`; no reference input.
 fn t_migrate_tx(
   input_datum: GlobalStateDatum,
@@ -2504,7 +2506,7 @@ test migrate_lists_fails_on_a_deactivated_protocol() fail {
 // Supply is never seen on chain, only headroom: the minting authority
 // requires the GlobalState output to carry `mintable_amount - minted`, never
 // below zero, and a burn mints a NEGATIVE quantity. The GlobalState logic
-// accepts each of these (it checks only that field 6 alone changed) and the
+// accepts each of these (it checks only that field 8 alone changed) and the
 // minting proxy checks no amount; the authority decides. So a cap of 0, or one
 // set below what is already in circulation (indistinguishable on chain), never
 // blocks a burn — and every burn hands its quantity back as headroom that can
@@ -2600,6 +2602,25 @@ test logic_fails_when_admin_is_its_own_hash() fail {
       input_datum,
       GlobalStateDatum { ..input_datum, upgrades_locked: True },
       [],
+    ),
+  )
+}
+
+// The same for the minting authority: this withdrawal is in every transaction
+// the logic validates, and MintSecurity alone would then satisfy the minting
+// proxy. The admin signs, so only the minting-authority guard refuses (a trap).
+test logic_fails_when_the_minting_authority_is_its_own_hash() fail {
+  let input_datum = GlobalStateDatum {
+    ..t_datum(False, False),
+    minting_script_credential_hash: t_gs_logic,
+  }
+  run_spend(
+    input_datum,
+    lock_upgrades_redeemer(),
+    t_tx(
+      input_datum,
+      GlobalStateDatum { ..input_datum, upgrades_locked: True },
+      [t_admin],
     ),
   )
 }
@@ -2879,7 +2900,7 @@ test rotate_gs_logic_succeeds_with_the_consistent_fixture() {
 }
 
 // The output is the input unchanged: rotated to itself, field 0 keeps its
-// value, so the append-only comparison passes and only the self-rotation
+// value, so the pinned-prefix comparison passes and only the self-rotation
 // guard refuses.
 test rotate_to_the_current_logic_fails_with_its_own_redeemer() {
   let r: Data = rotate_gs_redeemer(t_gs_logic)
@@ -2965,87 +2986,101 @@ test rotate_gs_logic_fails_when_the_minting_script_changes() {
   )
 }
 
-test rotate_gs_logic_fails_when_the_mintable_amount_changes() {
-  !outgoing(
-    t_new_gs_logic,
-    t_rotate_tx(GlobalStateDatum { ..t_rotated_datum(), mintable_amount: 7 }),
+// The supply headroom (field 8) is free: before the lock, a rotation the
+// incoming logic accepts may amend it, and this version's incoming side
+// refuses that.
+test rotate_gs_logic_outgoing_allows_a_changed_mintable_amount() {
+  let tx = t_rotate_tx(
+    GlobalStateDatum { ..t_rotated_datum(), mintable_amount: 7 },
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
-// The datum is append-only across a rotation: every v1 field after field 0
-// keeps its value. One refusal per field not covered above; each differs from
-// `rotate_gs_logic_succeeds_when_admin_signs` only in that field, and each is
-// a False return of the prefix comparison.
-test rotate_gs_logic_outgoing_refuses_a_changed_transfers_paused() {
-  !outgoing(
-    t_new_gs_logic,
-    t_rotate_tx(
-      GlobalStateDatum { ..t_rotated_datum(), transfers_paused: True },
-    ),
+// The free zone (fields 7–14) is the incoming logic's to vet: the outgoing
+// side accepts a change to any of them, and this version's incoming side
+// refuses it (a False return of its equality), end to end. One case per free
+// field, `mintable_amount` above included; each differs from
+// `rotate_gs_logic_succeeds_when_admin_signs` only in that field.
+test rotate_gs_logic_outgoing_allows_a_changed_transfers_paused() {
+  let tx = t_rotate_tx(
+    GlobalStateDatum { ..t_rotated_datum(), transfers_paused: True },
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
-test rotate_gs_logic_outgoing_refuses_a_changed_denylist_linked_list_policy_id() {
-  !outgoing(
-    t_new_gs_logic,
-    t_rotate_tx(
-      GlobalStateDatum {
-        ..t_rotated_datum(),
-        denylist_linked_list_policy_id: t_dl_ll_policy,
-      },
-    ),
+test rotate_gs_logic_outgoing_allows_a_changed_denylist_linked_list_policy_id() {
+  let tx = t_rotate_tx(
+    GlobalStateDatum {
+      ..t_rotated_datum(),
+      denylist_linked_list_policy_id: t_dl_ll_policy,
+    },
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
-test rotate_gs_logic_outgoing_refuses_a_changed_security_info() {
-  !outgoing(
-    t_new_gs_logic,
-    t_rotate_tx(
-      GlobalStateDatum {
-        ..t_rotated_datum(),
-        security_info: builtin.constr_data(0, [builtin.i_data(7)]),
-      },
-    ),
+test rotate_gs_logic_outgoing_allows_a_changed_security_info() {
+  let tx = t_rotate_tx(
+    GlobalStateDatum {
+      ..t_rotated_datum(),
+      security_info: builtin.constr_data(0, [builtin.i_data(7)]),
+    },
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
-test rotate_gs_logic_outgoing_refuses_a_changed_trusted_entity_vkeys() {
-  !outgoing(
-    t_new_gs_logic,
-    t_rotate_tx(
-      GlobalStateDatum {
-        ..t_rotated_datum(),
-        trusted_entity_vkeys: [Pair(t_vkey_10, builtin.i_data(1))],
-      },
-    ),
+test rotate_gs_logic_outgoing_allows_a_changed_trusted_entity_vkeys() {
+  let tx = t_rotate_tx(
+    GlobalStateDatum {
+      ..t_rotated_datum(),
+      trusted_entity_vkeys: [Pair(t_vkey_10, builtin.i_data(1))],
+    },
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
-test rotate_gs_logic_outgoing_refuses_a_changed_member_root_hash() {
-  !outgoing(
-    t_new_gs_logic,
-    t_rotate_tx(
-      GlobalStateDatum { ..t_rotated_datum(), member_root_hash: t_root32 },
-    ),
+test rotate_gs_logic_outgoing_allows_a_changed_member_root_hash() {
+  let tx = t_rotate_tx(
+    GlobalStateDatum { ..t_rotated_datum(), member_root_hash: t_root32 },
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
-test rotate_gs_logic_outgoing_refuses_a_changed_requires_sender_kyc() {
-  !outgoing(
-    t_new_gs_logic,
-    t_rotate_tx(
-      GlobalStateDatum { ..t_rotated_datum(), requires_sender_kyc: True },
-    ),
+test rotate_gs_logic_outgoing_allows_a_changed_requires_sender_kyc() {
+  let tx = t_rotate_tx(
+    GlobalStateDatum { ..t_rotated_datum(), requires_sender_kyc: True },
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
-test rotate_gs_logic_outgoing_refuses_a_changed_requires_receiver_kyc() {
-  !outgoing(
-    t_new_gs_logic,
-    t_rotate_tx(
-      GlobalStateDatum { ..t_rotated_datum(), requires_receiver_kyc: True },
-    ),
+test rotate_gs_logic_outgoing_allows_a_changed_requires_receiver_kyc() {
+  let tx = t_rotate_tx(
+    GlobalStateDatum { ..t_rotated_datum(), requires_receiver_kyc: True },
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
 // The input is unlocked, so the lock check passes; only the comparison
@@ -3064,17 +3099,20 @@ test rotate_gs_logic_outgoing_refuses_a_changed_network_id() {
   )
 }
 
-// The output's last field removed: a shorter datum is refused.
-test rotate_gs_logic_outgoing_refuses_a_dropped_last_field() {
+// The output's last field (14) removed: the outgoing side accepts a shorter
+// datum that keeps the pinned zone, and this version's incoming side refuses
+// it.
+test rotate_gs_logic_outgoing_allows_a_dropped_last_field() {
   let raw: Data = t_rotated_datum()
   expect [_, ..rest] = list.reverse(builtin.unconstr_fields(raw))
-  !outgoing(
-    t_new_gs_logic,
-    with_raw_output(
-      t_rotate_tx(t_rotated_datum()),
-      builtin.constr_data(0, list.reverse(rest)),
-    ),
+  let tx = with_raw_output(
+    t_rotate_tx(t_rotated_datum()),
+    builtin.constr_data(0, list.reverse(rest)),
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
 // Constructor 1 with the rotated datum's fields: refused by the constructor
@@ -3134,37 +3172,40 @@ test rotate_gs_logic_fails_with_a_reference_script_on_the_output() {
   )
 }
 
-// "Don't block updates": a new version may append fields after the input's,
-// and the outgoing logic leaves them to it.
+// "Don't block updates": a new version may extend the datum after field 14,
+// and the outgoing logic leaves that to it; this version's incoming side
+// refuses it.
 test rotate_gs_logic_outgoing_allows_an_appended_field() {
   let raw: Data = t_rotated_datum()
-  outgoing(
-    t_new_gs_logic,
-    with_raw_output(
-      t_rotate_tx(t_rotated_datum()),
-      builtin.constr_data(
-        0,
-        list.concat(builtin.unconstr_fields(raw), [builtin.i_data(1)]),
-      ),
+  let tx = with_raw_output(
+    t_rotate_tx(t_rotated_datum()),
+    builtin.constr_data(
+      0,
+      list.concat(builtin.unconstr_fields(raw), [builtin.i_data(1)]),
     ),
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
 test rotate_gs_logic_outgoing_allows_two_appended_fields() {
   let raw: Data = t_rotated_datum()
-  outgoing(
-    t_new_gs_logic,
-    with_raw_output(
-      t_rotate_tx(t_rotated_datum()),
-      builtin.constr_data(
-        0,
-        list.concat(
-          builtin.unconstr_fields(raw),
-          [builtin.i_data(1), builtin.b_data(#"ff")],
-        ),
+  let tx = with_raw_output(
+    t_rotate_tx(t_rotated_datum()),
+    builtin.constr_data(
+      0,
+      list.concat(
+        builtin.unconstr_fields(raw),
+        [builtin.i_data(1), builtin.b_data(#"ff")],
       ),
     ),
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
 // ── incoming side (this version being installed) ─────────────────────────────
@@ -3176,6 +3217,54 @@ test rotate_gs_logic_incoming_accepts_only_field_0_rewritten() {
 test rotate_gs_logic_incoming_rejects_another_change() {
   !incoming(
     t_rotate_tx(GlobalStateDatum { ..t_rotated_datum(), mintable_amount: 7 }),
+  )
+}
+
+// The last free field: the strict equality covers the whole datum, not a
+// prefix (a False return).
+test rotate_gs_logic_incoming_rejects_a_changed_requires_receiver_kyc() {
+  !incoming(
+    t_rotate_tx(
+      GlobalStateDatum { ..t_rotated_datum(), requires_receiver_kyc: True },
+    ),
+  )
+}
+
+// Nor may the output grow: a 16th field is refused (a False return).
+test rotate_gs_logic_incoming_rejects_an_appended_field() {
+  let raw: Data = t_rotated_datum()
+  !incoming(
+    with_raw_output(
+      t_rotate_tx(t_rotated_datum()),
+      builtin.constr_data(
+        0,
+        list.concat(builtin.unconstr_fields(raw), [builtin.i_data(1)]),
+      ),
+    ),
+  )
+}
+
+// The input decode is what makes the incoming equality safe: an input this
+// version cannot read (here `requires_receiver_kyc` as an Int) traps there,
+// so an output that passes the equality always decodes. The output is that
+// input with only field 0 rewritten, so the equality alone would accept it.
+test rotate_gs_logic_incoming_refuses_an_input_it_cannot_decode() fail {
+  let raw: Data = t_datum(False, False)
+  let input_fields = utils.replace_data_field(
+    builtin.unconstr_fields(raw),
+    idx_requires_receiver_kyc,
+    builtin.i_data(7),
+  )
+  let tx = kyc_tx_raw(
+    builtin.constr_data(0, input_fields),
+    set_global_state_script_credential_hash(input_fields, t_new_gs_logic),
+  )
+  incoming(
+    Transaction {
+      ..tx,
+      withdrawals: both_withdrawals(),
+      redeemers: rotation_redeemers(t_new_gs_logic),
+    },
   )
 }
 
@@ -3234,6 +3323,22 @@ test rotate_gs_logic_incoming_fails_when_admin_is_its_own_hash() fail {
       input_datum,
       rotated(input_datum, t_new_gs_logic),
       [t_new_gs_logic],
+    ),
+  )
+}
+
+// An input whose minting authority is the incoming logic's own hash is refused
+// before the comparison (a trap), as for every non-genesis action.
+test rotate_gs_logic_incoming_fails_when_the_minting_authority_is_its_own_hash() fail {
+  let input_datum = GlobalStateDatum {
+    ..t_datum(False, False),
+    minting_script_credential_hash: t_new_gs_logic,
+  }
+  incoming(
+    t_rotate_tx_from(
+      input_datum,
+      rotated(input_datum, t_new_gs_logic),
+      [t_admin],
     ),
   )
 }
@@ -3489,7 +3594,7 @@ test datum_cap_set_mintable_amount_rejects_an_output_over_the_cap() {
   !mintable_case(-1)
 }
 
-// Outgoing rotation: the successor may append fields, but the datum it
+// Outgoing rotation: the successor may extend the datum, but the datum it
 // inherits must respect the outgoing logic's cap.
 fn rotation_case(cap_offset: Int) -> Bool {
   let output_raw = appended(t_rotated_datum())
@@ -3610,7 +3715,7 @@ test datum_cap_does_not_block_a_pause_over_the_cap() {
   )
 }
 
-// ── Append-only: the outgoing logic keeps every field but field 0 ────────────
+// ── Pinned zone: the outgoing logic keeps fields 0–6 but field 0 ─────────────
 
 fn rotated_core_with_tail(tail: List<Data>) -> Data {
   let raw: Data = t_rotated_datum()
@@ -3623,9 +3728,9 @@ fn rotated_core_with_tail(tail: List<Data>) -> Data {
   )
 }
 
-// A different shape after the core — here 10 fields, the tail retyped — is
-// refused (a False return of the prefix comparison).
-test rotate_gs_logic_outgoing_refuses_a_reshaped_tail() {
+// A different shape after the core — here 10 fields, so fields 5–6 change
+// type — is refused (a False return of the prefix comparison).
+test rotate_gs_logic_outgoing_refuses_a_retyped_pinned_zone() {
   !outgoing(
     t_new_gs_logic,
     with_raw_output(
@@ -3643,29 +3748,61 @@ test rotate_gs_logic_outgoing_refuses_a_reshaped_tail() {
   )
 }
 
-// A v1 field after the core retyped (transfers_paused as bytes) is refused.
-test rotate_gs_logic_outgoing_refuses_a_retyped_tail_field() {
+// A free field retyped (transfers_paused, field 7, as bytes): the outgoing
+// side accepts it, and this version's incoming side refuses it.
+test rotate_gs_logic_outgoing_allows_a_retyped_free_field() {
   let raw: Data = t_rotated_datum()
   let fields = utils.replace_data_field(
     builtin.unconstr_fields(raw),
     idx_transfers_paused,
     builtin.b_data(#"00"),
   )
-  !outgoing(
-    t_new_gs_logic,
-    with_raw_output(
-      t_rotate_tx(t_rotated_datum()),
-      builtin.constr_data(0, fields),
-    ),
+  let tx = with_raw_output(
+    t_rotate_tx(t_rotated_datum()),
+    builtin.constr_data(0, fields),
   )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
 }
 
-// The core alone, with every field after it dropped, is refused even though
-// the permanent readers could read it.
+// The core alone, 5 fields and so short of the pinned zone, is refused even
+// though the permanent readers could read it.
 test rotate_gs_logic_outgoing_refuses_the_core_alone() {
   !outgoing(
     t_new_gs_logic,
     with_raw_output(t_rotate_tx(t_rotated_datum()), rotated_core_with_tail([])),
+  )
+}
+
+fn rotated_pinned_prefix(count: Int) -> Data {
+  let raw: Data = t_rotated_datum()
+  builtin.constr_data(0, list.take(builtin.unconstr_fields(raw), count))
+}
+
+// The pinned zone alone, every free field dropped: the outgoing side accepts
+// it, and this version's incoming side refuses it.
+test rotate_gs_logic_outgoing_accepts_the_pinned_zone_alone() {
+  let tx = with_raw_output(
+    t_rotate_tx(t_rotated_datum()),
+    rotated_pinned_prefix(gs_pinned_field_count),
+  )
+  and {
+    outgoing(t_new_gs_logic, tx),
+    !incoming(tx),
+  }
+}
+
+// One field short of the pinned zone: refused (a False return of the prefix
+// comparison).
+test rotate_gs_logic_outgoing_refuses_a_six_field_output() {
+  !outgoing(
+    t_new_gs_logic,
+    with_raw_output(
+      t_rotate_tx(t_rotated_datum()),
+      rotated_pinned_prefix(gs_pinned_field_count - 1),
+    ),
   )
 }
 

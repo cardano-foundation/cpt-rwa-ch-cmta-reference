@@ -90,8 +90,8 @@ validator minting_logic_validator(global_state_policy_id: ByteArray) {
     }
     // NFT presence is what makes this the real GlobalState rather than a
     // datum an attacker fabricated to name an authority they control. Only core
-    // fields 0–4 are read: this script can never be redeployed, and the datum
-    // is append-only across a rotation, so it depends on nothing after them.
+    // fields 0–4 are read: this script can never be redeployed, and every
+    // rotation keeps them, so it depends on nothing after them.
     let gs_datum: GlobalStateCore = gs_core_from_output(
       gs_output,
       global_state_policy_id,

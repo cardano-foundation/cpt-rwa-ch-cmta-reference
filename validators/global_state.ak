@@ -126,11 +126,12 @@ fn sanitise_initial_datum(datum: GlobalStateDatum, self_mint: Assets) -> Bool {
     // The two lists must not be the same list. If the ids were equal,
     // every power-user node would double as a denylist node — and since a
     // power-user node's link is unconstrained by the denylist's ordering, the
-    // sanctions list would be satisfiable from day one and never bind. Both
-    // fields change afterwards only through `MigrateLists`, admin-signed and
-    // before `LockUpgrades`, which trusts the admin with the new ids (verified
-    // off-chain); a rotation keeps both. So this is the check for the ids
-    // genesis writes.
+    // sanctions list would be satisfiable from day one and never bind. After
+    // genesis the power-users id changes only through `MigrateLists`, and the
+    // denylist id through `MigrateLists` or, before `LockUpgrades`, a
+    // rotation the incoming logic accepts; `MigrateLists` is admin-signed,
+    // closed by `LockUpgrades`, and trusts the admin with the new ids
+    // (verified off-chain). So this is the check for the ids genesis writes.
     //
     // The length checks are the same defence one step earlier: a malformed id
     // can never name a real minting policy, so the corresponding list would be
