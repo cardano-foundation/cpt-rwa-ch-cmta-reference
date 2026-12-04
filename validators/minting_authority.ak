@@ -20,7 +20,7 @@ use types/cip68.{Cip68Datum} as types_cip68
 use types/denylist.{Denylist}
 use types/global_state.{
   GlobalStateDatum, GlobalStateReferenced, GlobalStateSpent, decode_global_state,
-  resolve_global_state,
+  resolve_global_state_pinned,
 }
 use types/kyc_proof.{Cip30Attestation, Cip30AttestationProof}
 use types/minting_authority.{
@@ -63,7 +63,7 @@ use utils.{must_be_signed_by_credential}
 ///      every one: `MintBurn` spends GlobalState (its bare
 ///      `global_state_input_index`), and GlobalState's continuing output
 ///      (`global_state_output_index`) keeps its address and non-ADA value and
-///      carries the input datum with field 5 (`mintable_amount`) alone
+///      carries the input datum with field 8 (`mintable_amount`) alone
 ///      rewritten to `in − minted`, never below zero; a burn credits it
 ///      (`debits_mintable_amount`). The other two cannot change supply.
 ///      `Register` mints no supply: at most the CIP-68 reference NFT,
@@ -140,11 +140,13 @@ use utils.{must_be_signed_by_credential}
 ///   6. POWER USERS ARE AUTHENTICATED UNDER GLOBALSTATE FIELD 3
 ///      (`power_user_linked_list_policy_id`), read from the NFT-authenticated
 ///      GlobalState input — there is no compile-time copy to check it
-///      against. `power_user_list_script_hash` pins only the node's ADDRESS,
-///      and anyone can pay an NFT of a foreign policy there, so field 3 is the
-///      sole anchor for which list grants `can_mint` / `can_burn`. It is set
-///      once at genesis and no GlobalState logic may ever change its value
-///      (see the replacement-logic invariants in global_state_logic.ak).
+///      against, and the node's address is not re-checked (the list keeps
+///      every NFT of its policy at its spend script), so field 3 is the sole
+///      anchor for which list grants `can_mint` / `can_burn`. It is set
+///      at genesis and changes only through the GlobalState logic's
+///      `MigrateLists`, admin-signed and before `LockUpgrades`, to an id the
+///      admin is trusted with and which is verified off-chain (see the
+///      replacement-logic invariants in global_state_logic.ak).
 ///   7. A MintBurn THAT CHANGES NO SUPPLY AUTHORISES NOTHING.
 ///      A zero-delta MintBurn would let any `can_mint`
 ///      operator run this authority, and with it the minting proxy, beside
@@ -185,20 +187,6 @@ validator minting_authority_validator(
   /// Not circular: `gs_policy → proxy hash → issuance_policy_id → this
   /// validator`, and this validator is compiled last (it is the swappable one).
   security_policy_id: ByteArray,
-  /// The DENYLIST SPEND VALIDATOR's script hash, which every denylist element
-  /// a party cites must sit at. See `absence.with_denylist_element`.
-  denylist_script_hash: ByteArray,
-  /// The POWER-USERS SPEND VALIDATOR's script hash — not the list
-  /// policy id (they are separate validators with separate hashes).
-  ///
-  /// Element authentication ignores the address, so a power-user NFT carried
-  /// out of the list into a private wallet keeps authenticating whatever datum
-  /// its holder writes. The node's KEY stays pinned to the NFT asset name — so
-  /// the signature gate still binds — but the ROLE FLAGS come from the datum,
-  /// which means a revoked operator retains whichever powers their old key hash
-  /// signs for. Requiring the node to still live at the list's script address
-  /// is what makes revocation stick.
-  power_user_list_script_hash: ByteArray,
   /// F08: the hash of `transfer_logic_script.transfer_logic_validator` that
   /// registry field 3 must name, at registration and on every upgrade.
   ///
@@ -308,8 +296,6 @@ validator minting_authority_validator(
             destination_actions,
             security_asset_name,
             power_user_linked_list_policy_id,
-            denylist_script_hash,
-            power_user_list_script_hash,
             role_signed,
             self,
           ),
@@ -345,8 +331,10 @@ validator minting_authority_validator(
         // Read for the deactivation flag and the admin only, and always as a
         // reference input: GlobalState exists before any registration, and no
         // supply changes here, so nothing needs the GlobalState spend
-        // validator to run.
-        let gs_datum = resolve_global_state(
+        // validator to run. Only fields 0–6, the zone every rotation keeps,
+        // are decoded, so a later logic's free fields (7 onward) never stop a
+        // registration.
+        let gs_datum = resolve_global_state_pinned(
           self.inputs,
           self.reference_inputs,
           GlobalStateReferenced { global_state_ref_input_index },
@@ -462,7 +450,10 @@ validator minting_authority_validator(
         expect out_gs_cs: ByteArray = out_gs_cs_data
         expect out_gs_cs == global_state_policy_id
 
-        let gs_datum = resolve_global_state(
+        // Fields 0–6 only, through the pinned decode: the lock is read at
+        // position 6, which every rotation keeps, and the free fields (7
+        // onward) are not decoded, so a later logic may reshape them.
+        let gs_datum = resolve_global_state_pinned(
           self.inputs,
           self.reference_inputs,
           global_state_location,
@@ -526,7 +517,7 @@ fn only_permitted_assets_minted(
 /// under `security_policy_id` is debited from GlobalState's `mintable_amount`
 /// in this same transaction: the continuing output at
 /// `global_state_output_index` keeps the spent GlobalState input's address and
-/// non-ADA value, and its inline datum is the input datum with field 5 alone
+/// non-ADA value, and its inline datum is the input datum with field 8 alone
 /// set to `in − minted`, never below zero. A burn credits.
 ///
 /// The amount is ledger truth, derived from `self.mint`, never the redeemer's.
@@ -792,8 +783,6 @@ fn verify_mint_or_burn(
   destination_actions: List<PartyAction>,
   security_asset_name: ByteArray,
   power_user_linked_list_policy_id: ByteArray,
-  denylist_script_hash: ByteArray,
-  power_user_list_script_hash: ByteArray,
   // The withdraw handler's signature check: refuses the scripts that run in
   // this transaction (INVARIANT 8) before it accepts a signature.
   role_signed: fn(ByteArray) -> Bool,
@@ -816,7 +805,6 @@ fn verify_mint_or_burn(
   let (power_user_node_key, power_user_data) = utils.authenticated_power_user(
     power_user_ref_input.output,
     power_user_linked_list_policy_id,
-    power_user_list_script_hash,
   )
 
   // Destination verification (mirrors transfer_logic_script's per-output
@@ -857,7 +845,6 @@ fn verify_mint_or_burn(
       security_asset_name,
       gs_datum,
       power_user_node_key,
-      denylist_script_hash,
       self,
     )
   } else {
@@ -867,11 +854,14 @@ fn verify_mint_or_burn(
   and {
     // INVARIANT 7 — see the header. A MintBurn must change supply. One that
     // mints nothing would run this authority, and with it the minting proxy,
-    // beside ANY GlobalState action (only MintSecurity may carry a mint or
-    // burn), where their withdrawals count as signatures. No legitimate flow
-    // needs it: `MintBurn` mints or burns only `security_asset_name`, so a
-    // zero delta means nothing is minted at all. Applied to the ledger-derived
-    // `minted_amount`, which the next conjunct binds to the redeemer's.
+    // beside ANY GlobalState action (this repository's logic lets only
+    // MintSecurity carry a mint or burn, provided it was built with this
+    // token's name: that is an assumption about the installed logic, not
+    // something checked here), where their withdrawals count as signatures. No
+    // legitimate flow needs it: `MintBurn` mints or burns only
+    // `security_asset_name`, so a zero delta means nothing is minted at all.
+    // Applied to the ledger-derived `minted_amount`, which the next conjunct
+    // binds to the redeemer's.
     (minted_amount != 0)?,
     //Redeemer contains the amount just for easy reference for eventual other contracts
     (minted_amount == expected_minted_amount)?,
@@ -913,7 +903,6 @@ fn verify_mint_destinations(
   security_asset_name: ByteArray,
   gs_datum: GlobalStateDatum,
   power_user_node_key: ByteArray,
-  denylist_script_hash: ByteArray,
   self: Transaction,
 ) -> Bool {
   when outputs is {
@@ -944,7 +933,6 @@ fn verify_mint_destinations(
             security_asset_name,
             gs_datum,
             power_user_node_key,
-            denylist_script_hash,
             self,
           )
         } else {
@@ -986,7 +974,6 @@ fn verify_mint_destinations(
               action.denylist_ref_input_index,
               self.reference_inputs,
               gs_datum.denylist_linked_list_policy_id,
-              denylist_script_hash,
               fn(_, _) { True },
             ),
             verify_mint_destinations(
@@ -997,7 +984,6 @@ fn verify_mint_destinations(
               security_asset_name,
               gs_datum,
               power_user_node_key,
-              denylist_script_hash,
               self,
             ),
           }
@@ -1011,7 +997,6 @@ fn verify_mint_destinations(
           security_asset_name,
           gs_datum,
           power_user_node_key,
-          denylist_script_hash,
           self,
         )
       }
@@ -1077,9 +1062,9 @@ const test_dest_stake_hash: ByteArray =
 // The list SPEND validators' hashes — deliberately distinct from the
 // list POLICY ids above, because `denylist_validator`/`power_users_validator`
 // (spend) and their `mint` counterparts are separate validators with separate
-// hashes. The fixtures below place list nodes at THESE addresses; a node
-// anywhere else must now be rejected.
-const test_denylist_script_hash: ByteArray =
+// hashes. The fixtures below place list nodes at THESE addresses, where the
+// list mints keep them.
+const test_denylist_spend_hash: ByteArray =
   #"d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0"
 
 const test_pu_script_hash: ByteArray =
@@ -1191,6 +1176,34 @@ fn make_gs_ref_input_locked() -> Input {
       ..base.output,
       datum: InlineDatum(GlobalStateDatum { ..gs_datum, upgrades_locked: True }),
     },
+  }
+}
+
+// `make_gs_ref_input` with every field after the pinned zone (0–6) replaced
+// by five fields of other types, as a later logic may write them. `Register`
+// and `UpgradeRegistryNode` read only the pinned zone, so both accept it.
+fn make_gs_ref_input_with_reshaped_free_tail() -> Input {
+  let base = make_gs_ref_input()
+  expect InlineDatum(raw) = base.output.datum
+  let reshaped = builtin.constr_data(
+    0,
+    list.concat(
+      list.take(
+        builtin.unconstr_fields(raw),
+        global_state.gs_pinned_field_count,
+      ),
+      [
+        builtin.b_data(#"aa"),
+        builtin.list_data([]),
+        builtin.i_data(-1),
+        builtin.constr_data(3, []),
+        builtin.map_data([]),
+      ],
+    ),
+  )
+  Input {
+    ..base,
+    output: Output { ..base.output, datum: InlineDatum(reshaped) },
   }
 }
 
@@ -1377,7 +1390,7 @@ fn make_denylist_root_ref_input() -> Input {
     output_reference: test_out_ref(3),
     output: Output {
       address: Address {
-        payment_credential: Script(test_denylist_script_hash),
+        payment_credential: Script(test_denylist_spend_hash),
         stake_credential: None,
       },
       value: merge(
@@ -1410,7 +1423,7 @@ fn make_denylist_node_ref_input(pkh: ByteArray) -> Input {
     output_reference: test_out_ref(3),
     output: Output {
       address: Address {
-        payment_credential: Script(test_denylist_script_hash),
+        payment_credential: Script(test_denylist_spend_hash),
         stake_credential: None,
       },
       value: merge(
@@ -1570,8 +1583,6 @@ fn run_withdraw_named(
     test_registry_policy_id,
     test_proxy_hash,
     test_issuance_policy_id,
-    test_denylist_script_hash,
-    test_pu_script_hash,
     pinned_transfer_logic_hash,
     test_third_party_logic_hash,
     redeemer,
@@ -2020,6 +2031,19 @@ test register_plain_name_succeeds_minting_nothing() {
   run_withdraw(
     register_redeemer(),
     make_register_tx(zero, [], [test_admin_hash]),
+  )
+}
+
+/// A registration reads only GlobalState's pinned zone (fields 0–6): a free
+/// tail a later logic reshaped does not stop it. POSITIVE CONTROL for the
+/// same transaction: `register_plain_name_succeeds_minting_nothing`.
+test register_accepts_a_global_state_with_a_reshaped_free_tail() {
+  run_withdraw(
+    register_redeemer(),
+    Transaction {
+      ..make_register_tx(zero, [], [test_admin_hash]),
+      reference_inputs: [make_gs_ref_input_with_reshaped_free_tail()],
+    },
   )
 }
 
@@ -2737,6 +2761,19 @@ fn upgraded_node() -> Output {
   )
 }
 
+// An upgrade reads only GlobalState's pinned zone (fields 0–6), the lock at
+// field 6 included: a free tail a later logic reshaped does not stop it.
+test upgrade_accepts_a_global_state_with_a_reshaped_free_tail() {
+  run_withdraw(
+    upgrade_redeemer(),
+    make_upgrade_tx(
+      upgraded_node(),
+      make_gs_ref_input_with_reshaped_free_tail(),
+      [test_admin_hash],
+    ),
+  )
+}
+
 test upgrade_succeeds_when_global_state_is_spent() {
   run_withdraw(
     UpgradeRegistryNode {
@@ -2996,8 +3033,6 @@ test publish_accepts_credential_registration() {
     test_registry_policy_id,
     test_proxy_hash,
     test_issuance_policy_id,
-    test_denylist_script_hash,
-    test_pu_script_hash,
     test_transfer_logic_hash,
     test_third_party_logic_hash,
     builtin.constr_data(0, []),
@@ -3024,8 +3059,6 @@ test publish_rejects_credential_deregistration() {
     test_registry_policy_id,
     test_proxy_hash,
     test_issuance_policy_id,
-    test_denylist_script_hash,
-    test_pu_script_hash,
     test_transfer_logic_hash,
     test_third_party_logic_hash,
     builtin.constr_data(0, []),
@@ -3218,8 +3251,6 @@ test an_authority_built_with_one_hash_for_both_scripts_refuses_registration() fa
     test_registry_policy_id,
     test_proxy_hash,
     test_issuance_policy_id,
-    test_denylist_script_hash,
-    test_pu_script_hash,
     test_transfer_logic_hash,
     test_transfer_logic_hash,
     register_redeemer(),
